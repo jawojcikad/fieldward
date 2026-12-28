@@ -56,7 +56,7 @@ async function exportInstance(job: JobRow): Promise<Record<string, unknown>> {
 
   const bundle: Record<string, unknown> = {
     exportedAt: new Date().toISOString(),
-    generator: 'Fieldward 1.0',
+    generator: 'Fieldward 1.1',
     instance: org
       ? {
           id: org.id,

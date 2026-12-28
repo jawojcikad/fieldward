@@ -1,6 +1,6 @@
 {
   "name": "@fieldward/mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Zero-dependency MCP stdio bridge for Fieldward self-hosted safety inspections & CAPA",
   "type": "module",
   "license": "MIT",
