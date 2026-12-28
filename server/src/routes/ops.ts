@@ -35,7 +35,7 @@ const redisReachable = async (): Promise<boolean> => {
 
 /** Readiness: can we serve traffic? Returns minimal status without leaking internals. */
 routes.get('/ready', async (c) => {
-  const checks: Record<string, { ok: boolean }> = {}
+  const checks: Record<string, { ok: boolean; degraded?: boolean }> = {}
 
   try {
     await pingDatabase()
@@ -54,10 +54,8 @@ routes.get('/ready', async (c) => {
   // Redis is reported but never gates readiness: the API degrades to local
   // event fan-out and local rate limiting, so losing it degrades the fleet
   // rather than taking it offline.
-  if (cacheConfigured()) {
-    await redisReachable().catch(() => false)
-  }
-  checks.eventBus = { ok: true }
+  const redisDown = cacheConfigured() ? !(await redisReachable().catch(() => false)) : false
+  checks.eventBus = redisDown ? { ok: true, degraded: true } : { ok: true }
 
   const ready = Object.values(checks).every((check) => check.ok)
   return c.json({ ready, checks }, ready ? 200 : 503)

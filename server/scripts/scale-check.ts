@@ -81,19 +81,24 @@ try {
   if (!healthy.every(Boolean)) process.exit(1)
 
   /* --- 1. cross-node live events ------------------------------------- */
-  interface ReadyPayload {
-    liveTransport?: string
-  }
-  const readyA = (await (await fetch(`http://localhost:${NODE_A_PORT}/api/ready`)).json()) as ReadyPayload
-  const readyB = (await (await fetch(`http://localhost:${NODE_B_PORT}/api/ready`)).json()) as ReadyPayload
-  check(
-    'both nodes report the Redis event bus',
-    readyA.liveTransport === 'redis pub/sub' && readyB.liveTransport === 'redis pub/sub',
-    { a: readyA.liveTransport, b: readyB.liveTransport },
-  )
-
+  const cookieA = await login(NODE_A_PORT)
   const cookieB = await login(NODE_B_PORT)
   check('node B accepts a sign-in', cookieB.includes('fw_at'))
+
+  interface StatusPayload {
+    liveTransport?: string
+  }
+  const statusA = (await (
+    await fetch(`http://localhost:${NODE_A_PORT}/api/status`, { headers: { Cookie: cookieA } })
+  ).json()) as StatusPayload
+  const statusB = (await (
+    await fetch(`http://localhost:${NODE_B_PORT}/api/status`, { headers: { Cookie: cookieB } })
+  ).json()) as StatusPayload
+  check(
+    'both nodes report the Redis event bus',
+    statusA.liveTransport === 'redis pub/sub' && statusB.liveTransport === 'redis pub/sub',
+    { a: statusA.liveTransport, b: statusB.liveTransport },
+  )
 
   const controller = new AbortController()
   const stream = await fetch(`http://localhost:${NODE_B_PORT}/api/events`, {
@@ -184,14 +189,13 @@ try {
     if (up) {
       const ready = (await (await fetch(`http://localhost:${SOLO_PORT}/api/ready`)).json()) as {
         ready?: boolean
-        checks?: Record<string, { ok: boolean; detail?: string }>
-        liveTransport?: string
+        checks?: Record<string, { ok: boolean; degraded?: boolean }>
       }
       // Readiness must not fail: the API is perfectly able to serve locally.
       check('readiness does not fail because Redis is down', ready.ready === true, ready.checks)
       check(
-        'readiness reports the event bus as unreachable rather than pretending',
-        String(ready.checks?.eventBus?.detail ?? '').includes('unreachable'),
+        'readiness reports the event bus as degraded rather than pretending',
+        ready.checks?.eventBus?.degraded === true,
         ready.checks?.eventBus,
       )
 
