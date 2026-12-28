@@ -317,6 +317,14 @@ export const openApiDocument = {
       get: { tags: ['integrations'], summary: 'List webhook endpoints', responses: { 200: { description: 'OK' } } },
       post: { tags: ['integrations'], summary: 'Register an endpoint (returns the signing secret once)', responses: { 201: { description: 'Created' } } },
     },
+    '/mcp': {
+      get: { tags: ['integrations'], summary: 'Describe the native Streamable HTTP MCP endpoint', responses: { 200: { description: 'OK' } } },
+      post: {
+        tags: ['integrations'],
+        summary: 'Model Context Protocol JSON-RPC 2.0 endpoint (tools/list, tools/call, resources/list, resources/read)',
+        responses: { 200: { description: 'JSON-RPC 2.0 response' }, 202: { description: 'Notification accepted' } },
+      },
+    },
     '/schedules': {
       get: { tags: ['integrations'], summary: 'Recurring inspection schedules', responses: { 200: { description: 'OK' } } },
       post: { tags: ['integrations'], summary: 'Create a schedule', responses: { 201: { description: 'Created' } } },

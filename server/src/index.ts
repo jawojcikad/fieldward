@@ -31,6 +31,7 @@ import tokenRoutes, { apiTokenAuth } from './routes/tokens'
 import webhookRoutes from './routes/webhooks'
 import scheduleRoutes from './routes/schedules'
 import scimRoutes from './routes/scim'
+import { createMcpRoutes } from './routes/mcp'
 import { checkpoint } from './db/client'
 import type { AppEnv } from './types'
 import type { Context } from 'hono'
@@ -147,7 +148,50 @@ export function createApp(): Hono<AppEnv> {
 
   // Public client capability summary — never expose filesystem paths or secret state.
   app.get('/api/config', (c) =>
-    c.json({ service: 'fieldward', version: '1.1.0', features: { offline: true, sse: true, qr: true } }),
+    c.json({
+      service: 'fieldward',
+      version: '1.1.0',
+      features: { offline: true, sse: true, qr: true, mcp: true },
+    }),
+  )
+
+  // Machine-readable agent discovery manifest (zero sensitive state).
+  app.get('/.well-known/agent.json', (c) =>
+    c.json({
+      name: 'Fieldward',
+      description:
+        'Open-source, self-hosted field safety inspection, corrective action (CAPA), and compliance platform.',
+      version: '1.1.0',
+      license: 'MIT',
+      repository: 'https://github.com/jawojcikad/fieldward',
+      image: 'ghcr.io/jawojcikad/fieldward:latest',
+      endpoints: {
+        llmsTxt: '/llms.txt',
+        openApi: '/api/openapi.json',
+        docs: '/api/docs',
+        mcp: '/api/mcp',
+        health: '/api/health',
+        ready: '/api/ready',
+        bootstrap: '/api/auth/bootstrap',
+      },
+      mcp: {
+        transport: 'streamable-http',
+        endpoint: '/api/mcp',
+        authentication: 'Bearer fw_pat_…',
+      },
+      standards: [
+        'ISO 45001',
+        'OSHA 1910',
+        'OSHA 1910.147 (LOTO)',
+        'OSHA 1910.178 (Forklift)',
+        'OSHA 1926.451 (Scaffolding)',
+        'NFPA 10',
+        'EN 15635',
+        'HACCP',
+        'IEC 60364',
+        'EU 89/391 / BHP PL',
+      ],
+    }),
   )
 
   // Machine-readable agent discovery file (https://llmstxt.org).
@@ -177,6 +221,7 @@ export function createApp(): Hono<AppEnv> {
   app.route('/api/tokens', tokenRoutes)
   app.route('/api/webhooks', webhookRoutes)
   app.route('/api/schedules', scheduleRoutes)
+  app.route('/api/mcp', createMcpRoutes(app))
   app.route('/api', opsRoutes)
   app.route('/api', openApiRoutes)
   // SCIM is an IdP contract, not a UI one: it lives outside /api and is

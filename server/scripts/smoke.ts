@@ -124,6 +124,17 @@ async function main(): Promise<void> {
     llmsText.slice(0, 120),
   )
 
+  const agentManifest = await api<{ mcp?: { endpoint?: string }; standards?: string[] }>('/.well-known/agent.json', {
+    jar: null,
+  })
+  check(
+    'GET /.well-known/agent.json advertises MCP endpoint and compliance standards',
+    agentManifest.status === 200 &&
+      agentManifest.body.mcp?.endpoint === '/api/mcp' &&
+      (agentManifest.body.standards?.length ?? 0) >= 10,
+    agentManifest.body,
+  )
+
   const ready = await api<{ ready: boolean; checks: Record<string, { ok: boolean }> }>('/api/ready', { jar: null })
   check('GET /api/ready is ready', ready.status === 200 && ready.body.ready === true, ready.body)
 
@@ -694,6 +705,108 @@ async function enterpriseSection(ids: EnterpriseIds & { adminId: string }): Prom
       tokenMine.body,
     )
     await api(`/api/tokens/${siteOnlyToken.body.id}`, { method: 'DELETE' })
+  }
+
+  section('model context protocol (MCP)')
+  const mcpNoAuth = await api('/api/mcp', {
+    method: 'POST',
+    jar: null,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }),
+    expectStatus: 401,
+  })
+  check('POST /api/mcp refuses unauthenticated requests (401)', mcpNoAuth.status === 401, mcpNoAuth.body)
+
+  const mcpToken = await api<{ token: string; id: string }>('/api/tokens', {
+    method: 'POST',
+    body: JSON.stringify({ name: 'Smoke MCP read-only agent', scopes: ['site:read', 'audit:read', 'report:read'] }),
+  })
+  if (mcpToken.status === 201) {
+    const mcpHeaders = { Authorization: `Bearer ${mcpToken.body.token}` }
+    const mcpInit = await api<{ result?: { serverInfo?: { name?: string }; protocolVersion?: string } }>('/api/mcp', {
+      method: 'POST',
+      jar: null,
+      headers: mcpHeaders,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }),
+    })
+    check(
+      'MCP initialize succeeds with scoped bearer token',
+      mcpInit.status === 200 && mcpInit.body.result?.serverInfo?.name === 'fieldward',
+      mcpInit.body,
+    )
+
+    const mcpNotify = await fetch(`${BASE}/api/mcp`, {
+      method: 'POST',
+      headers: { ...mcpHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    })
+    check('MCP notification returns 202 Accepted', mcpNotify.status === 202, mcpNotify.status)
+
+    const mcpTools = await api<{ result?: { tools?: { name: string }[] } }>('/api/mcp', {
+      method: 'POST',
+      jar: null,
+      headers: mcpHeaders,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+    })
+    const toolNames = (mcpTools.body.result?.tools ?? []).map((t) => t.name)
+    check(
+      'MCP tools/list filters tools to the token scopes',
+      mcpTools.status === 200 &&
+        toolNames.includes('fieldward_list_sites') &&
+        toolNames.includes('fieldward_verify_audit_chain') &&
+        !toolNames.includes('fieldward_create_issue') &&
+        !toolNames.includes('fieldward_install_library_template'),
+      toolNames,
+    )
+
+    const mcpVerify = await api<{ result?: { isError?: boolean; content?: { text?: string }[] } }>('/api/mcp', {
+      method: 'POST',
+      jar: null,
+      headers: mcpHeaders,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'fieldward_verify_audit_chain', arguments: {} },
+      }),
+    })
+    check(
+      'MCP tools/call executes permitted audit verification tool',
+      mcpVerify.status === 200 &&
+        mcpVerify.body.result?.isError === false &&
+        (mcpVerify.body.result?.content?.[0]?.text ?? '').includes('"ok": true'),
+      mcpVerify.body,
+    )
+
+    const mcpDenied = await api<{ result?: { isError?: boolean; content?: { text?: string }[] } }>('/api/mcp', {
+      method: 'POST',
+      jar: null,
+      headers: mcpHeaders,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'fieldward_create_issue', arguments: { title: 'Blocked', siteId: ids.siteId } },
+      }),
+    })
+    check(
+      'MCP tools/call refuses tools outside the token scopes',
+      mcpDenied.status === 200 && mcpDenied.body.result?.isError === true,
+      mcpDenied.body,
+    )
+
+    const mcpRes = await api<{ result?: { contents?: { uri: string; text: string }[] } }>('/api/mcp', {
+      method: 'POST',
+      jar: null,
+      headers: mcpHeaders,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'resources/read', params: { uri: 'fieldward://openapi' } }),
+    })
+    check(
+      'MCP resources/read serves OpenAPI spec',
+      mcpRes.status === 200 && (mcpRes.body.result?.contents?.[0]?.text ?? '').includes('"openapi"'),
+      mcpRes.body,
+    )
+
+    await api(`/api/tokens/${mcpToken.body.id}`, { method: 'DELETE' })
   }
 
   const tokenListTokens = await api('/api/tokens', {

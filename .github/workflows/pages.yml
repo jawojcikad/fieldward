@@ -1,0 +1,83 @@
+name: Publish Docs & Agent Discovery (GitHub Pages)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build 5-language docs and static agent discovery files
+        run: |
+          bun run docs:build
+          mkdir -p _site/.well-known _site/skills/fieldward
+          cp -r docs/* _site/
+          cp llms.txt _site/llms.txt
+          cp AGENTS.md _site/AGENTS.md
+          cp skills/fieldward/SKILL.md _site/skills/fieldward/SKILL.md
+          bun -e '
+            import { writeFileSync } from "node:fs";
+            import { openApiDocument } from "./server/src/routes/ops";
+            writeFileSync("_site/openapi.json", JSON.stringify(openApiDocument, null, 2));
+            writeFileSync("_site/.well-known/agent.json", JSON.stringify({
+              name: "Fieldward",
+              description: "Open-source, self-hosted field safety inspection, corrective action (CAPA), and compliance platform.",
+              version: "1.1.0",
+              license: "MIT",
+              repository: "https://github.com/jawojcikad/fieldward",
+              image: "ghcr.io/jawojcikad/fieldward:latest",
+              docsUrl: "https://jawojcikad.github.io/fieldward/",
+              endpoints: {
+                llmsTxt: "https://jawojcikad.github.io/fieldward/llms.txt",
+                agentsMd: "https://jawojcikad.github.io/fieldward/AGENTS.md",
+                skill: "https://jawojcikad.github.io/fieldward/skills/fieldward/SKILL.md",
+                openApi: "https://jawojcikad.github.io/fieldward/openapi.json",
+                mcp: "/api/mcp"
+              },
+              mcp: {
+                transport: "streamable-http",
+                endpoint: "/api/mcp",
+                stdioBridge: "mcp/index.mjs",
+                authentication: "Bearer fw_pat_…"
+              }
+            }, null, 2));
+          '
+          touch _site/.nojekyll
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

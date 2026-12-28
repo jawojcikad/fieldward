@@ -64,7 +64,15 @@ curl -fsS -b /tmp/fw.cookies "$BASE/api/organizations/current/audit/verify"
 rm -f /tmp/fw.cookies
 ```
 
-Full API schema is always available at `GET /api/openapi.json` (and machine summary at `GET /llms.txt`).
+Full API schema is always available at `GET /api/openapi.json` (and machine summary at `GET /llms.txt` and `GET /.well-known/agent.json`).
+
+## 2.5 Operating Fieldward via Native MCP
+
+Every Fieldward server exposes a **Streamable HTTP MCP server at `POST /api/mcp`** authenticated with a scoped `Authorization: Bearer fw_pat_…` token (and optional `X-Org-Slug` header). Tools advertised by `tools/list` are dynamically filtered to the token's granted scopes and execute through the exact same RBAC, tenant-isolation, and audit-logging pipeline as REST.
+
+- Direct HTTP MCP clients: point at `https://<your-domain>/api/mcp` with `Authorization: Bearer fw_pat_…`.
+- Stdio MCP clients: run `node mcp/index.mjs` with `FIELDWARD_URL` and `FIELDWARD_TOKEN` (see [`mcp/README.md`](mcp/README.md)).
+- Portable agent instructions: [`skills/fieldward/SKILL.md`](skills/fieldward/SKILL.md).
 
 ## 3. Modifying the Codebase (Development Invariants)
 

@@ -1,0 +1,33 @@
+{
+  "name": "@fieldward/mcp",
+  "version": "1.0.0",
+  "description": "Zero-dependency MCP stdio bridge for Fieldward self-hosted safety inspections & CAPA",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "fieldward-mcp": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jawojcikad/fieldward.git",
+    "directory": "mcp"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "fieldward",
+    "ehs",
+    "safety",
+    "inspections",
+    "capa",
+    "iso-45001",
+    "osha"
+  ],
+  "engines": {
+    "node": ">=20"
+  }
+}
