@@ -55,7 +55,7 @@ export const env = {
   refreshTtlSeconds: num(process.env.REFRESH_TTL, 60 * 60 * 24 * 30), // 30 days
 
   webDist: resolve(repoRoot, 'web/dist'),
-  corsOrigins: (process.env.CORS_ORIGINS ?? 'http://localhost:5173,http://127.0.0.1:5173')
+  corsOrigins: (process.env.CORS_ORIGINS ?? (isProd ? '' : 'http://localhost:5173,http://127.0.0.1:5173'))
     .split(',')
     .map((origin) => origin.trim())
     .filter(Boolean),
@@ -67,8 +67,11 @@ export const env = {
   smtpToken: process.env.SMTP_TOKEN ?? '',
   /** Shared secret for encrypting secrets at rest and signing instance-level exports. */
   encryptionKey,
-  /** Allow any *authenticated* user to hit rate limits without a proxy in front. */
+  /** Trust reverse-proxy forwarded headers; read the right-most `trustProxyHops` entry. */
   trustProxy: process.env.TRUST_PROXY === '1',
+  trustProxyHops: Math.max(1, Math.trunc(num(process.env.TRUST_PROXY_HOPS, 1))),
+  /** Optional static bearer token for Prometheus scraping of `/api/metrics`. */
+  metricsToken: process.env.METRICS_TOKEN?.trim() ?? '',
   /**
    * The origin this deployment is reachable at.
    *

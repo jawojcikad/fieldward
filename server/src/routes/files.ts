@@ -3,7 +3,7 @@ import { and, eq } from 'drizzle-orm'
 import { db } from '../db/client'
 import { uploads } from '../db/schema'
 import { env } from '../env'
-import { notFound } from '../lib/errors'
+import { forbidden, notFound } from '../lib/errors'
 import { requireAuth } from '../middleware/auth'
 import { extensionForMime } from './uploads'
 import type { AppEnv } from '../types'
@@ -12,6 +12,14 @@ const routes = new Hono<AppEnv>()
 
 /** Authenticated photo/PDF delivery. Path is derived from the id, never the client. */
 routes.get('/:id', requireAuth, async (c) => {
+  const actor = c.get('user')
+  const canReadFiles =
+    actor.permissions.includes('*') ||
+    actor.permissions.includes('inspection:read') ||
+    actor.permissions.includes('issue:read') ||
+    actor.permissions.includes('report:read') ||
+    actor.permissions.includes('org:read')
+  if (!canReadFiles) throw forbidden('You do not have permission to view attachments')
   const id = c.req.param('id')
   const orgId = c.get('org').id
   // Photos belong to the instance that uploaded them.
@@ -27,11 +35,13 @@ routes.get('/:id', requireAuth, async (c) => {
   if (!(await file.exists())) throw notFound('File is no longer stored')
 
   const safeFilename = row.filename.replace(/[\r\n"\\]/g, '_').replace(/[^\x20-\x7e]/g, '_') || row.id
+  const allowInline = row.mime.startsWith('image/') && row.mime !== 'image/svg+xml'
   c.header('Content-Type', row.mime)
   c.header('Content-Length', String(row.size))
   c.header('Cache-Control', 'private, max-age=31536000, immutable')
   c.header('X-Content-Type-Options', 'nosniff')
-  c.header('Content-Disposition', `inline; filename="${safeFilename}"`)
+  c.header('Content-Security-Policy', "default-src 'none'; sandbox")
+  c.header('Content-Disposition', `${allowInline ? 'inline' : 'attachment'}; filename="${safeFilename}"`)
   return c.body(file)
 })
 

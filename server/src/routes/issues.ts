@@ -7,11 +7,13 @@ import { containsInsensitive } from '../db/dialect'
 import {
   ISSUE_STATUSES,
   SEVERITIES,
+  answers,
   comments,
   inspections,
   issues,
   memberships,
   sites,
+  uploads,
   users,
   type IssueStatus,
   type Severity,
@@ -42,6 +44,8 @@ const severityRank = sql<number>`case ${issues.severity}
   when 'medium' then 2
   else 3 end`
 
+const UPLOAD_ID_RE = /^upl_[A-Za-z0-9_-]{8,40}$/
+
 const createSchema = z.object({
   title: z.string().trim().min(3, 'Describe the issue').max(200),
   description: z.string().trim().max(4000).nullish(),
@@ -53,7 +57,7 @@ const createSchema = z.object({
   answerId: z.string().nullish(),
   itemId: z.string().nullish(),
   prompt: z.string().trim().max(600).nullish(),
-  photoIds: z.array(z.string().max(40)).max(12).nullish(),
+  photoIds: z.array(z.string().regex(UPLOAD_ID_RE, 'Invalid attachment id')).max(12).nullish(),
   assigneeId: z.string().nullish(),
   dueDate: z.string().datetime().nullish(),
   immediateAction: z.string().trim().max(2000).nullish(),
@@ -66,13 +70,30 @@ const patchSchema = z.object({
   severity: z.enum(SEVERITIES).optional(),
   status: z.enum(ISSUE_STATUSES).optional(),
   category: z.string().trim().max(80).nullish(),
-  photoIds: z.array(z.string().max(40)).max(12).nullish(),
+  photoIds: z.array(z.string().regex(UPLOAD_ID_RE, 'Invalid attachment id')).max(12).nullish(),
   assigneeId: z.string().nullish(),
   dueDate: z.string().datetime().nullish(),
   rootCause: z.string().trim().max(4000).nullish(),
   immediateAction: z.string().trim().max(2000).nullish(),
   resolutionNote: z.string().trim().max(4000).nullish(),
 })
+
+async function assertOrgUploads(photoIds: string[] | null | undefined, orgId: string): Promise<void> {
+  if (!photoIds || photoIds.length === 0) return
+  const unique = [...new Set(photoIds)]
+  const found = await db
+    .select({ id: uploads.id })
+    .from(uploads)
+    .where(and(eq(uploads.orgId, orgId), inArray(uploads.id, unique)))
+  if (found.length !== unique.length) {
+    throw badRequest('One or more photo attachments were not found in this instance')
+  }
+}
+
+const isUniqueIssueCodeError = (error: unknown): boolean => {
+  const message = error instanceof Error ? error.message : String(error)
+  return /UNIQUE constraint failed: issues\.code|duplicate key value violates unique constraint/i.test(message)
+}
 
 const commentSchema = z.object({
   body: z.string().trim().min(1, 'Write something first').max(4000),
@@ -312,39 +333,60 @@ routes.post('/', requirePermission('issue:create'), async (c) => {
     inspection = found
   }
 
+  if (body.answerId) {
+    const [foundAnswer] = await db
+      .select({ id: answers.id, inspectionId: answers.inspectionId })
+      .from(answers)
+      .innerJoin(inspections, eq(answers.inspectionId, inspections.id))
+      .where(and(eq(answers.id, body.answerId), eq(inspections.orgId, orgId)))
+      .limit(1)
+    if (!foundAnswer || (body.inspectionId && foundAnswer.inspectionId !== body.inspectionId)) {
+      throw notFound('Answer not found')
+    }
+  }
+
+  await assertOrgUploads(body.photoIds, orgId)
   await requireAssignee(body.assigneeId, orgId, actor.isPlatformAdmin)
 
   const now = new Date()
-  const row: typeof issues.$inferSelect = {
-    id: newId('iss'),
-    code: await nextIssueCode(),
-    title: body.title,
-    description: body.description ?? null,
-    severity: body.severity,
-    status: body.status,
-    category: body.category ?? null,
-    orgId,
-    siteId: body.siteId,
-    inspectionId: body.inspectionId ?? null,
-    answerId: body.answerId ?? null,
-    itemId: body.itemId ?? null,
-    prompt: body.prompt ?? null,
-    photoIds: body.photoIds ?? null,
-    assigneeId: body.assigneeId ?? null,
-    dueDate: body.dueDate ? new Date(body.dueDate) : null,
-    rootCause: null,
-    immediateAction: body.immediateAction ?? null,
-    resolutionNote: null,
-    resolvedAt: null,
-    verifiedAt: null,
-    verifiedBy: null,
-    closedAt: null,
-    clientId: body.clientId ?? null,
-    createdBy: actor.id,
-    createdAt: now,
-    updatedAt: now,
+  let row!: typeof issues.$inferSelect
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    row = {
+      id: newId('iss'),
+      code: await nextIssueCode(),
+      title: body.title,
+      description: body.description ?? null,
+      severity: body.severity,
+      status: body.status,
+      category: body.category ?? null,
+      orgId,
+      siteId: body.siteId,
+      inspectionId: body.inspectionId ?? null,
+      answerId: body.answerId ?? null,
+      itemId: body.itemId ?? null,
+      prompt: body.prompt ?? null,
+      photoIds: body.photoIds ?? null,
+      assigneeId: body.assigneeId ?? null,
+      dueDate: body.dueDate ? new Date(body.dueDate) : null,
+      rootCause: null,
+      immediateAction: body.immediateAction ?? null,
+      resolutionNote: null,
+      resolvedAt: null,
+      verifiedAt: null,
+      verifiedBy: null,
+      closedAt: null,
+      clientId: body.clientId ?? null,
+      createdBy: actor.id,
+      createdAt: now,
+      updatedAt: now,
+    }
+    try {
+      await db.insert(issues).values(row)
+      break
+    } catch (error) {
+      if (!isUniqueIssueCodeError(error) || attempt === 4) throw error
+    }
   }
-  await db.insert(issues).values(row)
 
   if (inspection && !inspection.assigneeId && body.assigneeId) {
     await db
@@ -451,6 +493,20 @@ routes.patch('/:id', requirePermission('issue:create'), async (c) => {
   if (body.severity && !canManageAll && !isOwner) {
     throw forbidden('Only the reporter can change severity')
   }
+  if (body.photoIds !== undefined) {
+    await assertOrgUploads(body.photoIds, orgId)
+  }
+
+  // Verified/closed corrective actions are immutable unless explicitly re-opened
+  // by a manager or verifier.
+  if (existing.status === 'closed') {
+    if (body.status !== 'open') {
+      throw conflict('A closed action cannot be modified until it is re-opened')
+    }
+    if (!canManageAll && !canVerify) {
+      throw forbidden('Only a manager or verifier can re-open a closed corrective action')
+    }
+  }
 
   const now = new Date()
   const patch: Record<string, unknown> = { updatedAt: now }
@@ -500,6 +556,8 @@ routes.patch('/:id', requirePermission('issue:create'), async (c) => {
     if (body.status === 'open') {
       patch.resolvedAt = null
       patch.closedAt = null
+      patch.verifiedAt = null
+      patch.verifiedBy = null
     }
   } else if (body.resolutionNote !== undefined) {
     patch.resolutionNote = body.resolutionNote

@@ -3,9 +3,9 @@ import type { Context } from 'hono'
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
-import { desc, eq } from 'drizzle-orm'
+import { and, count, desc, eq, ne } from 'drizzle-orm'
 import { db } from '../db/client'
-import { ORG_MEMBERSHIP_ROLES, ssoConnections, users } from '../db/schema'
+import { ORG_MEMBERSHIP_ROLES, memberships, ssoConnections, users } from '../db/schema'
 import { badRequest, forbidden, notFound, validate } from '../lib/errors'
 import { recordSync } from '../lib/audit'
 import {
@@ -23,6 +23,7 @@ import { requestHost, requestMeta } from '../lib/request'
 import { issueSession } from '../lib/auth-service'
 import { decryptSecret, encryptSecret } from '../lib/secrets'
 import { DEFAULT_ORG_SLUG, findOrgById, findOrgBySlug, membershipFor, slugFromHost, upsertMembership, type TenantContext } from '../lib/tenancy'
+import { hasFullOrgAdmin, RESERVED_PERMISSIONS, ROLE_PERMISSIONS, type Permission } from '../lib/permissions'
 import { env } from '../env'
 import { requireAuth, requireFeature, requirePermission } from '../middleware/tenancy'
 import type { AppEnv } from '../types'
@@ -191,7 +192,12 @@ async function publicOrg(c: Context<AppEnv>): Promise<TenantContext> {
   return fallback
 }
 
+function scopedExternalId(issuer: string, subject: string): string {
+  return `${issuer}|${subject}`
+}
+
 async function createFederatedUser(input: {
+  issuer: string
   profile: OidcProfile
   email: string
   defaultRole: (typeof ORG_MEMBERSHIP_ROLES)[number]
@@ -218,7 +224,7 @@ async function createFederatedUser(input: {
     timezone: input.org.timezone,
     prefs: null,
     isPlatformAdmin: false,
-    externalId: input.profile.subject,
+    externalId: scopedExternalId(input.issuer, input.profile.subject),
     failedLogins: 0,
     lockedUntil: null,
     lastLoginIp: null,
@@ -272,8 +278,27 @@ routes.put('/config', requireAuth, requirePermission('sso:manage'), requireFeatu
 
   const issuer = body.issuer.replace(/\/+$/, '')
   const existing = (await connectionFor(org.id)) ?? null
-  const clientSecret = body.clientSecret ?? existing?.clientSecret
+  const clientSecret = body.clientSecret ?? (existing ? decryptSecret(existing.clientSecret) : undefined)
   if (!clientSecret) throw badRequest('A client secret is required to configure single sign-on')
+
+  const nextAutoAssign = body.autoAssignByDomain ?? existing?.autoAssignByDomain ?? false
+  if (nextAutoAssign && !actor.isPlatformAdmin) {
+    throw forbidden('Only a platform administrator can enable domain-based auto-assignment')
+  }
+
+  const nextDefaultRole = body.defaultRole ?? existing?.defaultRole ?? 'inspector'
+  if (!hasFullOrgAdmin(actor.permissions, actor.isPlatformAdmin)) {
+    if (nextDefaultRole === 'admin') {
+      throw forbidden('Only an instance administrator can set the default SSO role to admin')
+    }
+    const held = new Set(actor.permissions)
+    const disallowed = ROLE_PERMISSIONS[nextDefaultRole].filter(
+      (permission) => RESERVED_PERMISSIONS.includes(permission as Permission) || !held.has(permission),
+    )
+    if (disallowed.length > 0) {
+      throw forbidden(`Cannot set default SSO role with permissions you do not hold: ${disallowed.join(', ')}`)
+    }
+  }
 
   // Discovery is the validation: it proves the issuer really is an OIDC
   // provider and gives us the endpoints to pin for later logins.
@@ -293,9 +318,9 @@ routes.put('/config', requireAuth, requirePermission('sso:manage'), requireFeatu
     jwksUri: discovered.jwks_uri,
     emailDomain: body.emailDomain !== undefined ? body.emailDomain : (existing?.emailDomain ?? null),
     jitProvision: body.jitProvision ?? existing?.jitProvision ?? true,
-    autoAssignByDomain: body.autoAssignByDomain ?? existing?.autoAssignByDomain ?? false,
+    autoAssignByDomain: nextAutoAssign,
     allowUnverifiedEmail: body.allowUnverifiedEmail ?? existing?.allowUnverifiedEmail ?? false,
-    defaultRole: body.defaultRole ?? existing?.defaultRole ?? 'inspector',
+    defaultRole: nextDefaultRole,
     enabled: body.enabled ?? existing?.enabled ?? true,
   }
 
@@ -442,39 +467,84 @@ routes.get('/callback', async (c) => {
   let user: UserRow
   let provisioned = false
 
+  const assertSeatAvailable = async () => {
+    if (org.limits.seats <= 0) return
+    const [{ value: seats } = { value: 0 }] = await db
+      .select({ value: count() })
+      .from(memberships)
+      .where(and(eq(memberships.orgId, org.id), eq(memberships.status, 'active')))
+    if ((seats ?? 0) >= org.limits.seats) {
+      throw forbidden(`Seat limit reached (${org.limits.seats}) — ask an administrator to upgrade the plan`)
+    }
+  }
+
   if (!existingUser) {
     if (!connection.jitProvision) {
       throw forbidden('No account exists for this address — ask an administrator for an invitation')
     }
-    user = await createFederatedUser({ profile, email, defaultRole: connection.defaultRole, org })
+    await assertSeatAvailable()
+    user = await createFederatedUser({
+      issuer: connection.issuer,
+      profile,
+      email,
+      defaultRole: connection.defaultRole,
+      org,
+    })
     await upsertMembership({ orgId: org.id, userId: user.id, role: connection.defaultRole })
     provisioned = true
   } else {
     user = existingUser
     if (!user.isActive) throw forbidden('This account has been deactivated')
 
-    // Once an account has been linked to a subject, that subject is the only
-    // thing that may sign in as it. Without this, a second issuer covering the
-    // same domain — or a reassigned `sub` — maps onto any existing account,
-    // including an instance administrator's.
-    if (user.externalId && user.externalId !== profile.subject) {
+    // Platform operators must never be authenticated by a tenant-configured IdP:
+    // otherwise any tenant admin could point SSO at their own IdP and mint a
+    // platform-admin session.
+    if (user.isPlatformAdmin) {
+      throw forbidden('Platform administrators must sign in directly rather than through instance single sign-on')
+    }
+
+    const expectedExternalId = scopedExternalId(connection.issuer, profile.subject)
+    const [{ value: otherOrgs } = { value: 0 }] = await db
+      .select({ value: count() })
+      .from(memberships)
+      .where(and(eq(memberships.userId, user.id), ne(memberships.orgId, org.id)))
+    const belongsToOtherOrg = (otherOrgs ?? 0) > 0
+
+    // Prevent a tenant's IdP from claiming an account belonging to another
+    // instance unless that account is already bound to this exact issuer+subject.
+    if (belongsToOtherOrg && user.externalId !== expectedExternalId) {
+      throw forbidden('This account belongs to another instance and cannot be linked to this identity provider')
+    }
+
+    // Once an account has been linked to an issuer+subject, only that exact
+    // binding may sign in as it. Legacy raw `sub` bindings are accepted only
+    // for single-org accounts and upgraded in place.
+    const matchesBoundSubject =
+      user.externalId === expectedExternalId ||
+      (!belongsToOtherOrg && user.externalId === profile.subject)
+    if (user.externalId && !matchesBoundSubject) {
       throw forbidden('This account is already linked to a different identity at your provider')
     }
 
     // Access is per instance, so a known identity is still refused unless this
-    // instance opted into domain-based auto-assignment.
+    // instance opted into domain-based auto-assignment (and the user does not
+    // belong to another instance).
     const membership = await membershipFor(user.id, org.id)
     if (!membership) {
-      const mayAssign = connection.autoAssignByDomain && emailMatchesDomain(email, connection.emailDomain)
+      const mayAssign =
+        !belongsToOtherOrg &&
+        connection.autoAssignByDomain &&
+        emailMatchesDomain(email, connection.emailDomain)
       if (!mayAssign) throw forbidden('Your account is not a member of this instance')
+      await assertSeatAvailable()
       await upsertMembership({ orgId: org.id, userId: user.id, role: connection.defaultRole })
     }
 
-    // Pin the IdP subject on first federated sign-in so a future subject
-    // collision cannot hijack this account.
-    if (!user.externalId && profile.subject) {
-      await db.update(users).set({ externalId: profile.subject }).where(eq(users.id, user.id))
-      user = { ...user, externalId: profile.subject }
+    // Pin (or upgrade legacy raw subject to) the issuer-scoped subject so a
+    // different issuer or reassigned `sub` can never hijack this account.
+    if (!belongsToOtherOrg && profile.subject && user.externalId !== expectedExternalId) {
+      await db.update(users).set({ externalId: expectedExternalId }).where(eq(users.id, user.id))
+      user = { ...user, externalId: expectedExternalId }
     }
   }
 

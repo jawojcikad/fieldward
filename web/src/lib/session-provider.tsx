@@ -1,10 +1,29 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api, ApiError } from './api'
-import { clearOfflineData } from './offline'
+import { clearOfflineData, setOfflineUser } from './offline'
 import { queryClient } from './query'
 import { SessionContext, type LoginResult, type SessionValue } from './session'
 import { forgetTenant } from './tenant'
 import type { AuthUser, Permissions } from './types'
+
+const LAST_USER_KEY = 'fieldward.lastUserId'
+
+const readLastUserId = (): string | null => {
+  try {
+    return window.localStorage.getItem(LAST_USER_KEY)
+  } catch {
+    return null
+  }
+}
+
+const writeLastUserId = (userId: string | null): void => {
+  try {
+    if (userId) window.localStorage.setItem(LAST_USER_KEY, userId)
+    else window.localStorage.removeItem(LAST_USER_KEY)
+  } catch {
+    /* ignore storage quota/privacy mode failures */
+  }
+}
 const noPermissions: Permissions = {
   manageUsers: false,
   manageTemplates: false,
@@ -27,12 +46,22 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     setStatus('loading')
     try {
       const data = await api.get<{ user: AuthUser; permissions: Permissions }>('/api/auth/me')
+      const previousUserId = readLastUserId()
+      if (previousUserId && previousUserId !== data.user.id) {
+        // Different user signed in on a shared device (e.g. after session expiry):
+        // purge all cached API responses and queued writes belonging to the prior user.
+        queryClient.clear()
+        await clearOfflineData()
+      }
+      writeLastUserId(data.user.id)
+      setOfflineUser(data.user.id)
       setUser(data.user)
       setPermissions(data.permissions)
       setNeedsBootstrap(false)
       setStatus('authenticated')
     } catch (error) {
       if (error instanceof ApiError && error.isAuth) {
+        setOfflineUser(null)
         setUser(null)
         setStatus('anonymous')
         const server = await api
@@ -41,6 +70,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         setNeedsBootstrap(server.needsBootstrap)
       } else {
         // Server unreachable — keep the shell usable in offline mode.
+        setOfflineUser(null)
         setUser(null)
         setStatus('anonymous')
       }
@@ -69,14 +99,21 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         return user?.role === 'admin'
       },
       login: async (email: string, password: string): Promise<LoginResult> => {
-        // Drop any stale tenant selection from a previous user before signing in.
+        // Drop any stale tenant selection and cached data from a previous user.
         forgetTenant()
+        queryClient.clear()
         const data = await api.post<{
           user: AuthUser
           mfaRequired?: boolean
           mfaEnrolled?: boolean
           mfaVerified?: boolean
         }>('/api/auth/login', { email, password })
+        const previousUserId = readLastUserId()
+        if (previousUserId && previousUserId !== data.user.id) {
+          await clearOfflineData()
+        }
+        writeLastUserId(data.user.id)
+        setOfflineUser(data.user.id)
         const result: LoginResult = {
           mfaRequired: Boolean(data.mfaRequired),
           mfaEnrolled: Boolean(data.mfaEnrolled),
@@ -89,7 +126,11 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       },
       bootstrapAdmin: async (name: string, email: string, password: string) => {
         forgetTenant()
+        queryClient.clear()
+        await clearOfflineData()
         const data = await api.post<{ user: AuthUser }>('/api/auth/bootstrap', { name, email, password })
+        writeLastUserId(data.user.id)
+        setOfflineUser(data.user.id)
         setUser(data.user)
         setNeedsBootstrap(false)
         setStatus('authenticated')
@@ -98,6 +139,8 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       logout: async () => {
         await api.post('/api/auth/logout').catch(() => undefined)
         forgetTenant()
+        writeLastUserId(null)
+        setOfflineUser(null)
         queryClient.clear()
         await clearOfflineData()
         setUser(null)

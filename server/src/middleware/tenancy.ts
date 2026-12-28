@@ -18,7 +18,7 @@ import {
   type TenantContext,
 } from '../lib/tenancy'
 import { ACCESS_COOKIE } from '../lib/auth-service'
-import { mfaExempt, mfaRequiredFor } from '../lib/mfa'
+import { hasEnabledFactor, mfaExempt, mfaRequiredFor } from '../lib/mfa'
 import type { AppEnv, AuthUser } from '../types'
 import type { MembershipRole } from '../db/schema'
 import type { Permission } from '../lib/permissions'
@@ -108,21 +108,21 @@ export const requireAuth = createMiddleware<AppEnv>(async (c, next) => {
 
   // Enforce immediate session revocation (logout, MFA recovery, password reset,
   // offboarding) rather than waiting up to 30 minutes for the access JWT to expire.
-  if (claims.jti) {
-    const [activeSession] = await db
-      .select({ id: sessions.id })
-      .from(sessions)
-      .where(
-        and(
-          eq(sessions.id, claims.jti),
-          eq(sessions.userId, claims.sub),
-          isNull(sessions.revokedAt),
-          gt(sessions.expiresAt, new Date()),
-        ),
-      )
-      .limit(1)
-    if (!activeSession) throw unauthorized('Session has been revoked')
-  }
+  // Fail closed when `jti` is missing so unrevocable tokens are never accepted.
+  if (!claims.jti) throw unauthorized('Session is invalid')
+  const [activeSession] = await db
+    .select({ id: sessions.id })
+    .from(sessions)
+    .where(
+      and(
+        eq(sessions.id, claims.jti),
+        eq(sessions.userId, claims.sub),
+        isNull(sessions.revokedAt),
+        gt(sessions.expiresAt, new Date()),
+      ),
+    )
+    .limit(1)
+  if (!activeSession) throw unauthorized('Session has been revoked')
 
   const [user] = await db
     .select()
@@ -154,10 +154,15 @@ export const requireAuth = createMiddleware<AppEnv>(async (c, next) => {
     throw forbidden(`This instance is ${resolution.org.status}`)
   }
 
-  // Instance policy: a second factor is owed. The claim travels in the access
-  // token, so this costs nothing per request.
-  if (claims.mfa === false && mfaRequiredFor(resolution.org) && !mfaExempt(c.req.path)) {
-    throw new ApiError(403, 'Multi-factor authentication is required for this instance', 'mfa_required')
+  // Second factor policy: enforced whenever either the instance mandates MFA
+  // OR the user voluntarily enrolled an authenticator. Checking `hasEnabledFactor`
+  // only runs for unverified (`mfa: false`) sessions, so verified requests pay zero cost.
+  if (
+    claims.mfa === false &&
+    !mfaExempt(c.req.path) &&
+    (mfaRequiredFor(resolution.org) || (await hasEnabledFactor(user.id)))
+  ) {
+    throw new ApiError(403, 'Multi-factor authentication is required for this session', 'mfa_required')
   }
 
   const source = resolution.source

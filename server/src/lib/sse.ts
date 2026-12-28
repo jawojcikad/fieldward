@@ -28,7 +28,16 @@ export interface AppEvent {
 
 type Subscriber = (event: AppEvent) => void
 
-const subscribers = new Set<Subscriber>()
+interface SubscriberEntry {
+  send: Subscriber
+  orgId: string
+  userId: string
+}
+
+const MAX_SSE_PER_USER = 10
+const MAX_SSE_PER_ORG = 200
+
+const subscribers = new Set<SubscriberEntry>()
 const RING_SIZE = 100
 const ring: AppEvent[] = []
 const sequenceKey = 'fieldward:events:seq'
@@ -40,10 +49,21 @@ const nodeId = newId('node')
 let localSequence = 0
 let started = false
 
-export function subscribe(subscriber: Subscriber): () => void {
-  subscribers.add(subscriber)
+export function canSubscribe(orgId: string, userId: string): boolean {
+  let orgCount = 0
+  let userCount = 0
+  for (const entry of subscribers) {
+    if (entry.orgId === orgId) orgCount += 1
+    if (entry.userId === userId) userCount += 1
+  }
+  return orgCount < MAX_SSE_PER_ORG && userCount < MAX_SSE_PER_USER
+}
+
+export function subscribe(subscriber: Subscriber, meta: { orgId: string; userId: string }): () => void {
+  const entry: SubscriberEntry = { send: subscriber, orgId: meta.orgId, userId: meta.userId }
+  subscribers.add(entry)
   return () => {
-    subscribers.delete(subscriber)
+    subscribers.delete(entry)
   }
 }
 
@@ -55,12 +75,12 @@ export function eventsSince(lastEventId: number, orgId?: string | null): AppEven
 }
 
 function deliver(event: AppEvent): void {
-  for (const subscriber of subscribers) {
+  for (const entry of subscribers) {
     try {
-      subscriber(event)
+      entry.send(event)
     } catch {
       // A broken connection must not stop the others from being notified.
-      subscribers.delete(subscriber)
+      subscribers.delete(entry)
     }
   }
 }
@@ -149,4 +169,11 @@ export async function startEventBus(): Promise<boolean> {
 /** Live transport in use, for `/api/status`. */
 export const eventBusDescription = (): string => (env.redisUrl ? 'redis pub/sub' : 'in-process')
 
-export const subscriberCount = (): number => subscribers.size
+export function subscriberCount(orgId?: string): number {
+  if (!orgId) return subscribers.size
+  let count = 0
+  for (const entry of subscribers) {
+    if (entry.orgId === orgId) count += 1
+  }
+  return count
+}

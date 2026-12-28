@@ -6,9 +6,17 @@
  * only at registration is checking too early.
  */
 import { lookup } from 'node:dns/promises'
-import { isIP } from 'node:net'
+import http from 'node:http'
+import https from 'node:https'
+import { isIP, type LookupFunction } from 'node:net'
 import { env } from '../env'
 import { badRequest } from './errors'
+
+export interface PinnedTarget {
+  url: URL
+  address: string
+  family: 4 | 6
+}
 
 const PRIVATE_V4: [RegExp, string][] = [
   [/^0\./, 'this-network'],
@@ -60,9 +68,15 @@ function expandMappedIPv4(host: string): string | null {
     const v = (i: number) => Number.parseInt(prefixGroups[i]!, 16)
     const isMappedOrCompat =
       prefixGroups.slice(0, 5).every((_, i) => v(i) === 0) && (v(5) === 0 || v(5) === 0xffff)
-    // Well-known NAT64 prefix 64:ff9b::/96 embeds an IPv4 address in the low 32 bits.
-    const isNat64 = v(0) === 0x0064 && v(1) === 0xff9b && prefixGroups.slice(2, 6).every((_, i) => v(i + 2) === 0)
-    return isMappedOrCompat || isNat64 ? ipv4 : null
+    // RFC 2765 IPv4-translated prefix ::ffff:0:0/96
+    const isTranslated =
+      prefixGroups.slice(0, 4).every((_, i) => v(i) === 0) && v(4) === 0xffff && v(5) === 0
+    // Well-known NAT64 prefix 64:ff9b::/96 and RFC 8215 local-use NAT64 64:ff9b:1::/48
+    const isNat64 =
+      v(0) === 0x0064 &&
+      v(1) === 0xff9b &&
+      (v(2) === 0x0001 || (v(2) === 0 && prefixGroups.slice(3, 6).every((_, i) => v(i + 3) === 0)))
+    return isMappedOrCompat || isTranslated || isNat64 ? ipv4 : null
   }
 
   // `::ffff:xxxx:xxxx` (mapped, RFC 4291), `::xxxx:xxxx` (compatible, deprecated),
@@ -83,15 +97,19 @@ function expandMappedIPv4(host: string): string | null {
 
   const value = (index: number): number => Number.parseInt(groups[index]!, 16)
   const leadingZero = groups.slice(0, 5).every((_, index) => value(index) === 0)
+  const isTranslated =
+    groups.slice(0, 4).every((_, index) => value(index) === 0) && value(4) === 0xffff && value(5) === 0
   const isNat64 =
-    value(0) === 0x0064 && value(1) === 0xff9b && groups.slice(2, 6).every((_, index) => value(index + 2) === 0)
+    value(0) === 0x0064 &&
+    value(1) === 0xff9b &&
+    (value(2) === 0x0001 || (value(2) === 0 && groups.slice(3, 6).every((_, index) => value(index + 3) === 0)))
 
   // Group 6 decides which form this is: `ffff` for mapped, `0` for compatible.
   // Anything else is an ordinary IPv6 address that merely starts with zeroes.
   const sixth = value(5)
   const mapped = leadingZero && sixth === 0xffff
   const compatible = leadingZero && sixth === 0 && (value(6) !== 0 || value(7) !== 0)
-  if (!mapped && !compatible && !isNat64) return null
+  if (!mapped && !compatible && !isTranslated && !isNat64) return null
 
   const high = value(6)
   const low = value(7)
@@ -142,7 +160,7 @@ export function classifyAddress(address: string): string | null {
  * A developer who genuinely needs a local receiver opts in explicitly with
  * `ALLOW_PRIVATE_WEBHOOKS=1` rather than by not setting NODE_ENV.
  */
-export async function assertPublicUrl(rawUrl: string): Promise<void> {
+export async function assertPublicUrl(rawUrl: string): Promise<PinnedTarget> {
   let url: URL
   try {
     url = new URL(rawUrl)
@@ -151,7 +169,7 @@ export async function assertPublicUrl(rawUrl: string): Promise<void> {
   }
   if (url.username || url.password) throw badRequest('Credentials in the endpoint URL are not supported')
 
-  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase()
   const privateByName =
     BLOCKED_HOSTNAMES.has(host) || host.endsWith('.localhost') || host.endsWith('.internal') || host.endsWith('.local')
   const literal = classifyAddress(host)
@@ -162,23 +180,35 @@ export async function assertPublicUrl(rawUrl: string): Promise<void> {
     )
   }
 
-  if (isIP(host) === 0 && !env.allowPrivateWebhooks) {
-    let resolved: { address: string }[]
-    try {
-      resolved = await lookup(host, { all: true, verbatim: true })
-    } catch {
-      throw badRequest(`The host "${host}" could not be resolved`)
-    }
-    // Every answer must be public: a mixed A/AAAA set is how DNS rebinding hides.
+  const ipVersion = isIP(host)
+  if (ipVersion === 4 || ipVersion === 6) {
+    return { url, address: host, family: ipVersion }
+  }
+
+  let resolved: { address: string; family: number }[]
+  try {
+    resolved = await lookup(host, { all: true, verbatim: true })
+  } catch {
+    throw badRequest(`The host "${host}" could not be resolved`)
+  }
+  if (resolved.length === 0) {
+    throw badRequest(`The host "${host}" could not be resolved`)
+  }
+  // Every answer must be public: a mixed A/AAAA set is how DNS rebinding hides.
+  if (!env.allowPrivateWebhooks) {
     for (const entry of resolved) {
       const reason = classifyAddress(entry.address)
       if (reason) throw badRequest(`The host "${host}" resolves to a ${reason} address`)
     }
   }
+
+  const first = resolved[0]!
+  const family: 4 | 6 = first.family === 6 || isIP(first.address) === 6 ? 6 : 4
+  return { url, address: first.address, family }
 }
 
 /** Full policy: scheme, credentials, and destination. */
-export async function assertUsableUrl(rawUrl: string): Promise<void> {
+export async function assertUsableUrl(rawUrl: string): Promise<PinnedTarget> {
   let url: URL
   try {
     url = new URL(rawUrl)
@@ -188,5 +218,135 @@ export async function assertUsableUrl(rawUrl: string): Promise<void> {
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && !env.isProd)) {
     throw badRequest('Webhook endpoints must use https')
   }
-  await assertPublicUrl(rawUrl)
+  return assertPublicUrl(rawUrl)
+}
+
+export interface PinnedFetchResult {
+  ok: boolean
+  status: number
+  text: () => Promise<string>
+  json: () => Promise<unknown>
+}
+
+/**
+ * Outbound HTTP/HTTPS fetch pinned to the exact IP address validated by the
+ * SSRF guard. Eliminates the DNS-rebinding TOCTOU window between `lookup()`
+ * and opening the TCP socket, rejects 3xx redirects, enforces TLS SNI/cert
+ * verification against the original hostname, and caps response body size.
+ */
+export async function pinnedFetch(
+  rawUrl: string,
+  options: {
+    method?: string
+    headers?: Record<string, string>
+    body?: string | URLSearchParams
+    timeoutMs?: number
+    maxResponseBytes?: number
+    allowLocalhostInDev?: boolean
+  } = {},
+): Promise<PinnedFetchResult> {
+  const parsed = new URL(rawUrl)
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  const isDevLocalhost =
+    Boolean(options.allowLocalhostInDev) &&
+    !env.isProd &&
+    (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+    (host === 'localhost' || host === '127.0.0.1' || host === '::1')
+
+  let target: PinnedTarget
+  if (isDevLocalhost) {
+    const family: 4 | 6 = host === '::1' ? 6 : 4
+    target = { url: parsed, address: host === 'localhost' ? '127.0.0.1' : host, family }
+  } else {
+    target = await assertUsableUrl(rawUrl)
+  }
+
+  const method = (options.method ?? 'GET').toUpperCase()
+  const timeoutMs = options.timeoutMs ?? 10_000
+  const maxResponseBytes = options.maxResponseBytes ?? 1_048_576
+  const payload = options.body instanceof URLSearchParams ? options.body.toString() : options.body
+  const headers: Record<string, string> = { ...(options.headers ?? {}) }
+  if (payload !== undefined && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')) {
+    headers['Content-Length'] = String(Buffer.byteLength(payload))
+  }
+
+  const isHttps = target.url.protocol === 'https:'
+  const transport = isHttps ? https : http
+
+  const { status, body } = await new Promise<{ status: number; body: Buffer }>((resolve, reject) => {
+    let settled = false
+    const done = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      fn()
+    }
+
+    const req = transport.request(
+      {
+        protocol: target.url.protocol,
+        hostname: target.url.hostname.replace(/^\[|\]$/g, ''),
+        port: target.url.port ? Number(target.url.port) : isHttps ? 443 : 80,
+        path: `${target.url.pathname}${target.url.search}`,
+        method,
+        headers,
+        timeout: timeoutMs,
+        // Pin DNS resolution to the already-validated IP so no second DNS query
+        // can rebind the hostname to a private or metadata address.
+        lookup: ((_hostname: string, opts: unknown, cb?: unknown) => {
+          const callback = (typeof opts === 'function' ? opts : cb) as (
+            err: Error | null,
+            address: string | { address: string; family: number }[],
+            family?: number,
+          ) => void
+          const all = typeof opts === 'object' && opts !== null && (opts as { all?: boolean }).all === true
+          if (all) {
+            callback(null, [{ address: target.address, family: target.family }])
+          } else {
+            callback(null, target.address, target.family)
+          }
+        }) as unknown as LookupFunction,
+        ...(isHttps && isIP(host) === 0 ? { servername: host } : {}),
+      },
+      (res) => {
+        const statusCode = res.statusCode ?? 0
+        if (statusCode >= 300 && statusCode < 400) {
+          res.resume()
+          done(() => reject(new Error(`Redirects are not allowed (HTTP ${statusCode})`)))
+          return
+        }
+        const chunks: Buffer[] = []
+        let total = 0
+        res.on('data', (chunk: Buffer | string) => {
+          const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+          total += buf.byteLength
+          if (total > maxResponseBytes) {
+            req.destroy()
+            done(() => reject(new Error(`Response exceeded maximum size of ${maxResponseBytes} bytes`)))
+            return
+          }
+          chunks.push(buf)
+        })
+        res.on('end', () => {
+          done(() => resolve({ status: statusCode, body: Buffer.concat(chunks) }))
+        })
+        res.on('error', (err) => done(() => reject(err)))
+      },
+    )
+
+    req.on('timeout', () => {
+      req.destroy()
+      done(() => reject(new Error(`Outbound request timed out after ${timeoutMs}ms`)))
+    })
+    req.on('error', (err) => done(() => reject(err)))
+    if (payload !== undefined) req.write(payload)
+    req.end()
+  })
+
+  const textValue = body.toString('utf8')
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => textValue,
+    json: async () => JSON.parse(textValue) as unknown,
+  }
 }

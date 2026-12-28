@@ -29,6 +29,8 @@ export interface OutboxEntry {
   lastError?: string
   /** Instance active when the write was queued so replay targets the right org. */
   tenantSlug?: string | null
+  /** Account that queued the write so shared devices never replay across users. */
+  userId?: string | null
   /** Local-only entity id, so the UI can show a row before the server has it. */
   entityId?: string
 }
@@ -73,6 +75,11 @@ export interface SyncState {
 
 const listeners = new Set<SyncListener>()
 let state: SyncState = { online: navigator.onLine, pending: 0, syncing: false, lastSyncedAt: null, lastError: null }
+let activeUserId: string | null = null
+
+export function setOfflineUser(userId: string | null): void {
+  activeUserId = userId
+}
 
 function setState(patch: Partial<SyncState>): void {
   state = { ...state, ...patch }
@@ -110,12 +117,13 @@ async function enqueue(entry: Omit<OutboxEntry, 'id' | 'createdAt' | 'attempts'>
       ? `${entry.kind}:${entry.url}`
       : `${entry.kind}:${entry.url}:${JSON.stringify(entry.body).slice(0, 180)}`)
   const tenantSlug = entry.tenantSlug !== undefined ? entry.tenantSlug : getTenantSlug()
+  const userId = entry.userId !== undefined ? entry.userId : activeUserId
   const existing = await db.outbox.get(id)
   if (existing) {
     // Newer local intent wins; the id stays the same so we do not grow the queue.
-    await db.outbox.put({ ...existing, ...entry, id, tenantSlug, createdAt: Date.now(), attempts: existing.attempts })
+    await db.outbox.put({ ...existing, ...entry, id, tenantSlug, userId, createdAt: Date.now(), attempts: existing.attempts })
   } else {
-    await db.outbox.add({ ...entry, id, tenantSlug, createdAt: Date.now(), attempts: 0 })
+    await db.outbox.add({ ...entry, id, tenantSlug, userId, createdAt: Date.now(), attempts: 0 })
   }
   await refreshPending()
   if (navigator.onLine) void flushOutbox()
@@ -127,7 +135,7 @@ async function enqueue(entry: Omit<OutboxEntry, 'id' | 'createdAt' | 'attempts'>
  */
 let flushing = false
 export async function flushOutbox(): Promise<{ sent: number; failed: number }> {
-  if (flushing) return { sent: 0, failed: 0 }
+  if (flushing || !activeUserId) return { sent: 0, failed: 0 }
   flushing = true
   setState({ syncing: true })
 
@@ -137,6 +145,11 @@ export async function flushOutbox(): Promise<{ sent: number; failed: number }> {
   try {
     const entries = await db.outbox.orderBy('createdAt').toArray()
     for (const entry of entries) {
+      if (entry.userId && entry.userId !== activeUserId) {
+        // Never replay a previous user's queued mutations under a new session.
+        await db.outbox.delete(entry.id)
+        continue
+      }
       try {
         const headers = entry.tenantSlug ? { 'X-Org-Slug': entry.tenantSlug } : undefined
         await api.send(entry.method, entry.url, entry.body, headers)
@@ -171,7 +184,15 @@ export async function flushOutbox(): Promise<{ sent: number; failed: number }> {
   return { sent, failed }
 }
 
-/** Clears cached tenant data on sign-out (important on shared field tablets). */
+/** Clears cached tenant data on instance switch while keeping the user's own outbox. */
+export async function clearTenantCache(): Promise<void> {
+  await db.inspections.clear().catch(() => undefined)
+  if ('caches' in window) {
+    await window.caches.delete('fieldward-api').catch(() => undefined)
+  }
+}
+
+/** Clears cached tenant data and outbox on sign-out or user switch (important on shared field tablets). */
 export async function clearOfflineData(): Promise<void> {
   await Promise.all([db.inspections.clear(), db.outbox.clear()]).catch(() => undefined)
   if ('caches' in window) {

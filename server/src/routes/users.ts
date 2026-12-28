@@ -3,12 +3,13 @@ import { z } from 'zod'
 import { and, asc, count, eq, ne, or, type SQL } from 'drizzle-orm'
 import { db } from '../db/client'
 import { containsInsensitive } from '../db/dialect'
-import { ORG_MEMBERSHIP_ROLES, memberships, users, type MembershipRole, type Role } from '../db/schema'
+import { ORG_MEMBERSHIP_ROLES, memberships, roles as rolesTable, users, type MembershipRole, type Role } from '../db/schema'
 import { hashPassword, passwordProblems } from '../lib/password'
 import { revokeUserSessions } from '../lib/auth-service'
 import { badRequest, conflict, forbidden, notFound, validate } from '../lib/errors'
 import { record } from '../lib/audit'
 import { hueFromString, newId } from '../lib/ids'
+import { hasFullOrgAdmin, RESERVED_PERMISSIONS, ROLE_PERMISSIONS, type Permission } from '../lib/permissions'
 import { serializeUser } from '../lib/serialize'
 import { upsertMembership } from '../lib/tenancy'
 import { emitWebhookEvent } from '../lib/webhooks'
@@ -62,8 +63,13 @@ async function rosterRows(orgId: string, extra: SQL[] = []): Promise<RosterRow[]
 /** The identity fields the web roster consumes, with the instance role. */
 function serializeRosterRow(row: RosterRow) {
   const base = serializeUser(row.user)
+  const isActiveMember = row.membership.status === 'active'
   return {
     ...base,
+    // Do not expose global profile metadata of unaccepted cross-tenant invitations.
+    jobTitle: isActiveMember ? base.jobTitle : null,
+    phone: isActiveMember ? base.phone : null,
+    lastLoginAt: isActiveMember ? base.lastLoginAt : null,
     // Authorisation lives on the membership, so that is what the UI must show.
     role: row.membership.role,
     roleId: row.membership.roleId,
@@ -72,7 +78,7 @@ function serializeRosterRow(row: RosterRow) {
     membershipStatus: row.membership.status,
     orgId: row.membership.orgId,
     // A disabled membership is not an active member of this instance.
-    isActive: row.user.isActive && row.membership.status === 'active',
+    isActive: row.user.isActive && isActiveMember,
     userRole: row.user.role,
     joinedAt: row.membership.createdAt.toISOString(),
   }
@@ -95,11 +101,43 @@ routes.get('/', async (c) => {
   return c.json({ users: rows.map(serializeRosterRow) })
 })
 
+async function assertRoleCeiling(
+  actor: AppEnv['Variables']['user'],
+  orgId: string,
+  role: MembershipRole,
+  roleId?: string | null,
+): Promise<void> {
+  const isOrgAdmin = hasFullOrgAdmin(actor.permissions, actor.isPlatformAdmin)
+  if (isOrgAdmin) return
+
+  if (role === 'admin') {
+    throw forbidden('Only an instance administrator can manage or assign the administrator role')
+  }
+  let targetPermissions: readonly string[] = ROLE_PERMISSIONS[role]
+  if (roleId) {
+    const [customRole] = await db
+      .select({ permissions: rolesTable.permissions })
+      .from(rolesTable)
+      .where(and(eq(rolesTable.id, roleId), eq(rolesTable.orgId, orgId)))
+      .limit(1)
+    if (customRole) targetPermissions = customRole.permissions
+  }
+  const held = new Set(actor.permissions)
+  const disallowed = targetPermissions.filter(
+    (permission) => RESERVED_PERMISSIONS.includes(permission as Permission) || !held.has(permission),
+  )
+  if (disallowed.length > 0) {
+    throw forbidden(`Cannot manage or assign a role with permissions you do not hold: ${disallowed.join(', ')}`)
+  }
+}
+
 routes.post('/', requirePermission('member:invite'), async (c) => {
   const body = validate(createSchema, await c.req.json())
   const org = c.get('org')
   const orgId = org.id
   const actor = c.get('user')
+
+  await assertRoleCeiling(actor, orgId, body.role)
 
   const problems = passwordProblems(body.password)
   if (problems.length > 0) throw badRequest(`Password needs ${problems.join(', ')}`)
@@ -189,6 +227,15 @@ routes.patch('/:id', requirePermission('member:manage'), async (c) => {
   if (id === actor.id && body.isActive === false) {
     throw badRequest('You cannot deactivate your own account')
   }
+  if (id === actor.id && body.role !== undefined) {
+    throw badRequest('You cannot change your own role')
+  }
+
+  // Non-admins cannot modify a higher-privileged member or assign a higher role.
+  await assertRoleCeiling(actor, orgId, target.membership.role, target.membership.roleId)
+  if (body.role !== undefined) {
+    await assertRoleCeiling(actor, orgId, body.role)
+  }
 
   const demoting = (body.role !== undefined && body.role !== 'admin') || body.isActive === false
   if (target.membership.role === 'admin' && demoting) {
@@ -208,13 +255,27 @@ routes.patch('/:id', requirePermission('member:manage'), async (c) => {
     if ((admins?.value ?? 0) <= 1) throw badRequest('At least one active administrator is required')
   }
 
+  if (target.membership.status === 'invited' && body.isActive === true && !actor.isPlatformAdmin) {
+    throw forbidden('Invited members must accept their invitation before becoming active')
+  }
+  const org = c.get('org')
+  if (target.membership.status !== 'active' && body.isActive === true && org.limits.seats > 0 && !actor.isPlatformAdmin) {
+    const [{ value: seats } = { value: 0 }] = await db
+      .select({ value: count() })
+      .from(memberships)
+      .where(and(eq(memberships.orgId, orgId), eq(memberships.status, 'active')))
+    if ((seats ?? 0) >= org.limits.seats) {
+      throw conflict(`Seat limit reached (${org.limits.seats}) — upgrade the plan to activate more people`)
+    }
+  }
+
   // Protect shared/global identities across tenants: an admin of one instance
-  // cannot reset the password or globally disable an account belonging to
-  // another instance (or a platform operator).
+  // cannot reset the password or globally disable an account belonging to any
+  // other instance (even if disabled/invited there) or a platform operator.
   const [{ value: otherMemberships } = { value: 0 }] = await db
     .select({ value: count() })
     .from(memberships)
-    .where(and(eq(memberships.userId, id), ne(memberships.orgId, orgId), eq(memberships.status, 'active')))
+    .where(and(eq(memberships.userId, id), ne(memberships.orgId, orgId)))
   const sharedAccount = (otherMemberships ?? 0) > 0 || target.user.isPlatformAdmin
   const canEditIdentity = actor.isPlatformAdmin || !sharedAccount
 
@@ -240,8 +301,11 @@ routes.patch('/:id', requirePermission('member:manage'), async (c) => {
   }
 
   const membershipPatch: Record<string, unknown> = {}
-  if (body.role !== undefined && body.role !== target.membership.role) {
+  if (body.role !== undefined) {
     membershipPatch.role = body.role
+    // Explicitly clear any custom role when setting a built-in role so stale
+    // custom permissions never survive a demotion.
+    membershipPatch.roleId = null
   }
   if (body.isActive !== undefined) {
     membershipPatch.status = body.isActive ? 'active' : 'disabled'

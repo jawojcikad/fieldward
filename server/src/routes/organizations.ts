@@ -13,7 +13,7 @@ import {
   users,
   webhooks,
 } from '../db/schema'
-import { badRequest, conflict, notFound, validate } from '../lib/errors'
+import { badRequest, conflict, forbidden, notFound, validate } from '../lib/errors'
 import { revokeUserSessions } from '../lib/auth-service'
 import { recordSync, verifyChain } from '../lib/audit'
 import { newId, randomToken } from '../lib/ids'
@@ -25,7 +25,7 @@ import {
   requireOrgById,
   upsertMembership,
 } from '../lib/tenancy'
-import { canGrant, RESERVED_PERMISSIONS, ROLE_PERMISSIONS, sanitisePermissions } from '../lib/permissions'
+import { canGrant, hasFullOrgAdmin, RESERVED_PERMISSIONS, ROLE_PERMISSIONS, sanitisePermissions, type Permission } from '../lib/permissions'
 import { emitWebhookEvent } from '../lib/webhooks'
 import { requireAuth, requirePermission } from '../middleware/tenancy'
 import { hashPassword, passwordProblems } from '../lib/password'
@@ -243,8 +243,42 @@ routes.get('/current/usage', requirePermission('org:read'), async (c) => {
  * Members
  * ================================================================== */
 
+async function assertAssignableRole(
+  actor: AppEnv['Variables']['user'],
+  orgId: string,
+  role: (typeof ORG_MEMBERSHIP_ROLES)[number],
+  roleId: string | null | undefined,
+): Promise<void> {
+  const isOrgAdmin = hasFullOrgAdmin(actor.permissions, actor.isPlatformAdmin)
+
+  let targetPermissions: readonly string[] = ROLE_PERMISSIONS[role]
+  if (roleId) {
+    const [customRole] = await db
+      .select({ id: rolesTable.id, permissions: rolesTable.permissions })
+      .from(rolesTable)
+      .where(and(eq(rolesTable.id, roleId), eq(rolesTable.orgId, orgId)))
+      .limit(1)
+    if (!customRole) throw notFound('Custom role not found in this instance')
+    targetPermissions = customRole.permissions
+  }
+
+  if (isOrgAdmin) return
+
+  if (role === 'admin') {
+    throw forbidden('Only an instance administrator can assign the administrator role')
+  }
+  const held = new Set(actor.permissions)
+  const disallowed = targetPermissions.filter(
+    (permission) => RESERVED_PERMISSIONS.includes(permission as Permission) || !held.has(permission),
+  )
+  if (disallowed.length > 0) {
+    throw forbidden(`Cannot assign a role with permissions you do not hold: ${disallowed.join(', ')}`)
+  }
+}
+
 routes.get('/current/members', requirePermission('member:read'), async (c) => {
   const org = c.get('org')
+  const actor = c.get('user')
   const rows = await db
     .select({ membership: memberships, user: users })
     .from(memberships)
@@ -265,12 +299,12 @@ routes.get('/current/members', requirePermission('member:read'), async (c) => {
         id: row.user.id,
         name: row.user.name,
         email: row.user.email,
-        jobTitle: row.user.jobTitle,
+        jobTitle: row.membership.status === 'active' ? row.user.jobTitle : null,
         avatarHue: row.user.avatarHue,
         isActive: row.user.isActive,
-        isPlatformAdmin: row.user.isPlatformAdmin,
+        isPlatformAdmin: actor.isPlatformAdmin ? row.user.isPlatformAdmin : false,
         locale: row.user.locale,
-        lastLoginAt: row.user.lastLoginAt?.toISOString() ?? null,
+        lastLoginAt: row.membership.status === 'active' ? (row.user.lastLoginAt?.toISOString() ?? null) : null,
       },
     })),
     roles: Object.keys(ROLE_PERMISSIONS),
@@ -291,28 +325,23 @@ routes.post('/current/members', requirePermission('member:invite'), async (c) =>
     await c.req.json(),
   )
 
-  if (body.roleId) {
-    const [customRole] = await db
-      .select({ id: rolesTable.id })
-      .from(rolesTable)
-      .where(and(eq(rolesTable.id, body.roleId), eq(rolesTable.orgId, org.id)))
-      .limit(1)
-    if (!customRole) throw notFound('Custom role not found in this instance')
-  }
+  await assertAssignableRole(actor, org.id, body.role, body.roleId ?? null)
 
   const [existingUser] = await db.select().from(users).where(eq(users.email, body.email)).limit(1)
+  if (existingUser?.isPlatformAdmin && !actor.isPlatformAdmin) {
+    throw forbidden('Platform administrator accounts cannot be added by an instance administrator')
+  }
   let userId = existingUser?.id
 
   // Check seat limit whenever this adds a new active seat (for either new or existing users).
-  const alreadyActiveMember = userId
-    ? (
-        await db
-          .select({ id: memberships.id })
-          .from(memberships)
-          .where(and(eq(memberships.orgId, org.id), eq(memberships.userId, userId), eq(memberships.status, 'active')))
-          .limit(1)
-      ).length > 0
-    : false
+  const [existingMembership] = userId
+    ? await db
+        .select({ id: memberships.id, status: memberships.status })
+        .from(memberships)
+        .where(and(eq(memberships.orgId, org.id), eq(memberships.userId, userId)))
+        .limit(1)
+    : []
+  const alreadyActiveMember = existingMembership?.status === 'active'
 
   if (!alreadyActiveMember && org.limits.seats > 0) {
     const [{ value: seats }] = await db
@@ -324,6 +353,7 @@ routes.post('/current/members', requirePermission('member:invite'), async (c) =>
     }
   }
 
+  let initialStatus: 'active' | 'invited' = 'active'
   if (!userId) {
     const problems = body.password ? passwordProblems(body.password) : ['a temporary password']
     if (body.password && problems.length > 0) throw badRequest(`Password needs ${problems.join(', ')}`)
@@ -350,6 +380,11 @@ routes.post('/current/members', requirePermission('member:invite'), async (c) =>
       lastLoginAt: null,
       createdAt: new Date(),
     })
+  } else if (!alreadyActiveMember && !actor.isPlatformAdmin) {
+    // Existing accounts not yet active in this instance stay pending ('invited')
+    // even across duplicate POSTs so an admin cannot force-activate another
+    // tenant's user without their consent.
+    initialStatus = 'invited'
   }
 
   const membershipId = await upsertMembership({
@@ -358,7 +393,7 @@ routes.post('/current/members', requirePermission('member:invite'), async (c) =>
     role: body.role,
     roleId: body.roleId ?? null,
     invitedBy: actor.id,
-    status: 'active',
+    status: alreadyActiveMember ? 'active' : initialStatus,
   })
 
   await recordSync({
@@ -396,8 +431,44 @@ routes.patch('/current/members/:userId', requirePermission('member:manage'), asy
     .limit(1)
   if (!row) throw notFound('That person is not a member of this instance')
 
-  // Guard against locking the instance out of its own administration.
-  if ((body.role && body.role !== 'admin') || body.status === 'disabled') {
+  if (targetUserId === actor.id && (body.role !== undefined || body.roleId !== undefined)) {
+    throw badRequest('You cannot change your own role')
+  }
+
+  // Non-admins cannot alter the membership of someone holding higher privileges
+  // (e.g. an instance administrator or a custom role with permissions they lack).
+  const isOrgAdmin = hasFullOrgAdmin(actor.permissions, actor.isPlatformAdmin)
+  if (!isOrgAdmin) {
+    await assertAssignableRole(actor, org.id, row.role, row.roleId)
+  }
+
+  // Prevent force-activating a pending cross-tenant invitation without consent.
+  if (row.status === 'invited' && body.status === 'active' && !actor.isPlatformAdmin) {
+    throw forbidden('Invited members must accept their invitation before becoming active')
+  }
+  if (row.status !== 'active' && body.status === 'active' && org.limits.seats > 0 && !actor.isPlatformAdmin) {
+    const [{ value: seats } = { value: 0 }] = await db
+      .select({ value: count() })
+      .from(memberships)
+      .where(and(eq(memberships.orgId, org.id), eq(memberships.status, 'active')))
+    if ((seats ?? 0) >= org.limits.seats) {
+      throw conflict(`Seat limit reached (${org.limits.seats}) — upgrade the plan to activate more people`)
+    }
+  }
+
+  const nextRole = body.role ?? row.role
+  // Changing the built-in role without naming a custom role clears any stale custom roleId.
+  const nextRoleId =
+    body.roleId !== undefined ? body.roleId : body.role !== undefined ? null : row.roleId
+
+  if (body.role !== undefined || body.roleId !== undefined) {
+    await assertAssignableRole(actor, org.id, nextRole, nextRoleId)
+  }
+
+  // Guard against locking the instance out of its own administration (covers
+  // both 'disabled' and 'invited' demotions).
+  const demotingStatus = body.status !== undefined && body.status !== 'active'
+  if ((body.role && body.role !== 'admin') || demotingStatus) {
     if (row.role === 'admin' && row.userId === actor.id) {
       throw badRequest('You cannot remove your own administrator access')
     }
@@ -410,26 +481,17 @@ routes.patch('/current/members/:userId', requirePermission('member:manage'), asy
     }
   }
 
-  if (body.roleId) {
-    const [customRole] = await db
-      .select({ id: rolesTable.id })
-      .from(rolesTable)
-      .where(and(eq(rolesTable.id, body.roleId), eq(rolesTable.orgId, org.id)))
-      .limit(1)
-    if (!customRole) throw notFound('Custom role not found in this instance')
-  }
-
   await db
     .update(memberships)
     .set({
-      role: body.role ?? row.role,
-      roleId: body.roleId !== undefined ? body.roleId : row.roleId,
+      role: nextRole,
+      roleId: nextRoleId,
       status: body.status ?? row.status,
       notifications: body.notifications !== undefined ? body.notifications : row.notifications,
     })
     .where(eq(memberships.id, row.id))
 
-  if (body.status === 'disabled') {
+  if (demotingStatus) {
     await revokeUserSessions(targetUserId, org.id)
   }
 
@@ -485,8 +547,7 @@ routes.post('/current/roles', requirePermission('role:manage'), async (c) => {
   )
 
   const requested = sanitisePermissions(body.permissions)
-  const isOrgAdmin =
-    actor.isPlatformAdmin || actor.permissions.includes('*') || actor.permissions.includes('org:manage')
+  const isOrgAdmin = hasFullOrgAdmin(actor.permissions, actor.isPlatformAdmin)
   const held = new Set(actor.permissions)
   const disallowed = requested.filter(
     (permission) =>
@@ -546,8 +607,7 @@ routes.patch('/current/roles/:id', requirePermission('role:manage'), async (c) =
   let nextPermissions = row.permissions
   if (body.permissions) {
     const requested = sanitisePermissions(body.permissions)
-    const isOrgAdmin =
-      actor.isPlatformAdmin || actor.permissions.includes('*') || actor.permissions.includes('org:manage')
+    const isOrgAdmin = hasFullOrgAdmin(actor.permissions, actor.isPlatformAdmin)
     const held = new Set(actor.permissions)
     const disallowed = requested.filter(
       (permission) =>

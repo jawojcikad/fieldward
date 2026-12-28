@@ -12,6 +12,7 @@ import {
   memberships,
   sites,
   templates,
+  uploads,
   users,
   type AnswerValue,
   type InspectionStatus,
@@ -63,14 +64,33 @@ const patchSchema = z.object({
   status: z.enum(['draft', 'in_progress', 'submitted', 'closed']).optional(),
 })
 
+const UPLOAD_ID_RE = /^upl_[A-Za-z0-9_-]{8,40}$/
+
 const answerSchema = z.object({
   value: z.union([z.boolean(), z.number(), z.string(), z.array(z.string()), z.null()]).optional(),
   compliant: z.boolean().nullish(),
   na: z.boolean().default(false),
   note: z.string().trim().max(2000).nullish(),
-  photoIds: z.array(z.string().max(40)).max(12).nullish(),
+  photoIds: z.array(z.string().regex(UPLOAD_ID_RE, 'Invalid attachment id')).max(12).nullish(),
   clientUpdatedAt: z.string().datetime().optional(),
 })
+
+async function assertOrgUploads(photoIds: string[] | null | undefined, orgId: string): Promise<void> {
+  if (!photoIds || photoIds.length === 0) return
+  const unique = [...new Set(photoIds)]
+  const found = await db
+    .select({ id: uploads.id })
+    .from(uploads)
+    .where(and(eq(uploads.orgId, orgId), inArray(uploads.id, unique)))
+  if (found.length !== unique.length) {
+    throw badRequest('One or more photo attachments were not found in this instance')
+  }
+}
+
+const isUniqueCodeError = (error: unknown): boolean => {
+  const message = error instanceof Error ? error.message : String(error)
+  return /UNIQUE constraint failed: inspections\.code|duplicate key value violates unique constraint/i.test(message)
+}
 
 /**
  * Tenant-scoped inspection lookup. An inspection belonging to another instance
@@ -246,36 +266,44 @@ routes.post('/', requirePermission('inspection:create'), async (c) => {
   await requireAssignee(body.assigneeId, orgId, actor.isPlatformAdmin)
 
   const now = new Date()
-  const row: typeof inspections.$inferSelect = {
-    id: newId('ins'),
-    code: await nextInspectionCode(),
-    title: body.title?.trim() || `${snapshot.templateName} — ${site.name}`,
-    templateId: snapshot.templateId,
-    templateVersion: snapshot.templateVersion,
-    siteId: site.id,
-    inspectorId: actor.id,
-    assigneeId: body.assigneeId ?? null,
-    status: (body.startNow ? 'in_progress' : 'draft') as InspectionStatus,
-    snapshot,
-    orgId,
-    progress: 0,
-    answeredCount: 0,
-    itemCount,
-    score: null,
-    maxScore: null,
-    compliancePct: null,
-    hasCriticalFail: false,
-    notes: null,
-    scheduledFor: body.scheduledFor ? new Date(body.scheduledFor) : null,
-    startedAt: now,
-    submittedAt: null,
-    closedAt: null,
-    durationSec: null,
-    clientId: body.clientId ?? null,
-    createdAt: now,
-    updatedAt: now,
+  let row!: typeof inspections.$inferSelect
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    row = {
+      id: newId('ins'),
+      code: await nextInspectionCode(),
+      title: body.title?.trim() || `${snapshot.templateName} — ${site.name}`,
+      templateId: snapshot.templateId,
+      templateVersion: snapshot.templateVersion,
+      siteId: site.id,
+      inspectorId: actor.id,
+      assigneeId: body.assigneeId ?? null,
+      status: (body.startNow ? 'in_progress' : 'draft') as InspectionStatus,
+      snapshot,
+      orgId,
+      progress: 0,
+      answeredCount: 0,
+      itemCount,
+      score: null,
+      maxScore: null,
+      compliancePct: null,
+      hasCriticalFail: false,
+      notes: null,
+      scheduledFor: body.scheduledFor ? new Date(body.scheduledFor) : null,
+      startedAt: now,
+      submittedAt: null,
+      closedAt: null,
+      durationSec: null,
+      clientId: body.clientId ?? null,
+      createdAt: now,
+      updatedAt: now,
+    }
+    try {
+      await db.insert(inspections).values(row)
+      break
+    } catch (error) {
+      if (!isUniqueCodeError(error) || attempt === 4) throw error
+    }
   }
-  await db.insert(inspections).values(row)
 
   await db
     .update(templates)
@@ -421,6 +449,20 @@ routes.patch('/:id', requirePermission('inspection:run'), async (c) => {
     throw forbidden('Only the inspector or a manager can edit this inspection')
   }
 
+  // Immutable once closed; once submitted, only a manager may close it (no
+  // post-submission rewriting of title, notes, assignee, or schedule).
+  if (existing.status === 'closed') {
+    throw conflict('A closed inspection cannot be modified')
+  }
+  const hasMetadataMutation =
+    body.title !== undefined ||
+    body.notes !== undefined ||
+    body.assigneeId !== undefined ||
+    body.scheduledFor !== undefined
+  if (existing.status === 'submitted' && hasMetadataMutation) {
+    throw conflict('Submitted inspections cannot be modified — only closed by a manager')
+  }
+
   const patch: Record<string, unknown> = { updatedAt: new Date() }
   if (body.title !== undefined) patch.title = body.title
   if (body.notes !== undefined) patch.notes = body.notes
@@ -430,9 +472,6 @@ routes.patch('/:id', requirePermission('inspection:run'), async (c) => {
   }
   if (body.scheduledFor !== undefined) patch.scheduledFor = body.scheduledFor ? new Date(body.scheduledFor) : null
   if (body.status !== undefined && body.status !== existing.status) {
-    if (existing.status === 'closed') {
-      throw conflict('A closed inspection cannot change status')
-    }
     if (body.status === 'submitted') {
       throw badRequest('Submit inspections through POST /api/inspections/:id/submit')
     }
@@ -493,6 +532,8 @@ routes.put('/:id/answers/:itemId', requirePermission('inspection:run'), async (c
   const located = findItem(inspection.snapshot, itemId)
   if (!located) throw notFound('That question is not part of this inspection')
   const { item } = located
+
+  await assertOrgUploads(body.photoIds, orgId)
 
   const clientUpdatedAt = body.clientUpdatedAt ? new Date(body.clientUpdatedAt) : new Date()
   const [existing] = await db
@@ -594,7 +635,9 @@ routes.post('/:id/submit', requirePermission('inspection:run'), async (c) => {
   const now = new Date()
   const durationSec = Math.max(0, Math.round((now.getTime() - inspection.startedAt.getTime()) / 1000))
 
-  await db
+  // Atomic state transition prevents concurrent submit calls from duplicating
+  // auto-raised corrective actions or firing duplicate webhooks.
+  const [transitioned] = await db
     .update(inspections)
     .set({
       status: 'submitted',
@@ -606,7 +649,11 @@ routes.post('/:id/submit', requirePermission('inspection:run'), async (c) => {
       compliancePct: result.compliancePct,
       updatedAt: now,
     })
-    .where(and(eq(inspections.id, id), eq(inspections.orgId, orgId)))
+    .where(and(eq(inspections.id, id), eq(inspections.orgId, orgId), inArray(inspections.status, ['draft', 'in_progress'])))
+    .returning({ id: inspections.id })
+  if (!transitioned) {
+    throw conflict('This inspection has already been submitted')
+  }
 
   const raised = body.autoRaise ? await autoRaiseIssues(inspection, actor, result) : []
 
@@ -692,36 +739,44 @@ routes.post('/:id/duplicate', requirePermission('inspection:create'), async (c) 
   const now = new Date()
 
   const itemCount = source.snapshot.sections.reduce((total, section) => total + section.items.length, 0)
-  const row: typeof inspections.$inferSelect = {
-    id: newId('ins'),
-    code: await nextInspectionCode(),
-    title: source.title,
-    templateId: source.templateId,
-    templateVersion: source.templateVersion,
-    siteId: source.siteId,
-    inspectorId: actor.id,
-    assigneeId: source.assigneeId,
-    status: 'in_progress' as InspectionStatus,
-    snapshot: source.snapshot,
-    orgId,
-    progress: 0,
-    answeredCount: 0,
-    itemCount,
-    score: null,
-    maxScore: null,
-    compliancePct: null,
-    hasCriticalFail: false,
-    notes: null,
-    scheduledFor: null,
-    startedAt: now,
-    submittedAt: null,
-    closedAt: null,
-    durationSec: null,
-    clientId: null,
-    createdAt: now,
-    updatedAt: now,
+  let row!: typeof inspections.$inferSelect
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    row = {
+      id: newId('ins'),
+      code: await nextInspectionCode(),
+      title: source.title,
+      templateId: source.templateId,
+      templateVersion: source.templateVersion,
+      siteId: source.siteId,
+      inspectorId: actor.id,
+      assigneeId: source.assigneeId,
+      status: 'in_progress' as InspectionStatus,
+      snapshot: source.snapshot,
+      orgId,
+      progress: 0,
+      answeredCount: 0,
+      itemCount,
+      score: null,
+      maxScore: null,
+      compliancePct: null,
+      hasCriticalFail: false,
+      notes: null,
+      scheduledFor: null,
+      startedAt: now,
+      submittedAt: null,
+      closedAt: null,
+      durationSec: null,
+      clientId: null,
+      createdAt: now,
+      updatedAt: now,
+    }
+    try {
+      await db.insert(inspections).values(row)
+      break
+    } catch (error) {
+      if (!isUniqueCodeError(error) || attempt === 4) throw error
+    }
   }
-  await db.insert(inspections).values(row)
 
   record({
     userId: actor.id,

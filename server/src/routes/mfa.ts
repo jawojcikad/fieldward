@@ -1,10 +1,10 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { and, count, eq, isNull } from 'drizzle-orm'
+import { and, count, eq, isNull, lt, sql } from 'drizzle-orm'
 import { db } from '../db/client'
 import { mfaFactors, sessions, users } from '../db/schema'
-import { ApiError, badRequest, notFound, tooMany, unauthorized, validate } from '../lib/errors'
-import { hasEnabledFactor, mfaRequiredFor } from '../lib/mfa'
+import { ApiError, badRequest, forbidden, notFound, tooMany, unauthorized, validate } from '../lib/errors'
+import { hasEnabledFactor } from '../lib/mfa'
 import { recordSync } from '../lib/audit'
 import {
   generateRecoveryCodes,
@@ -41,8 +41,10 @@ const RECOVERY_CODE_COUNT = 8
 /** Unauthenticated "I lost my phone" path — the hardest limit in the app. */
 const recoveryLimiter = rateLimit({ scope: 'mfa:recovery', windowMs: 15 * 60_000, max: 5 })
 
-/** Six-digit codes have a tiny keyspace, so guessing gets its own tighter budget. */
+/** Six-digit codes have a tiny keyspace, so guessing gets its own tighter budget per action. */
+const verifyLimiter = rateLimit({ scope: 'mfa:verify', windowMs: 5 * 60_000, max: 10 })
 const challengeLimiter = rateLimit({ scope: 'mfa:challenge', windowMs: 5 * 60_000, max: 10 })
+const disableLimiter = rateLimit({ scope: 'mfa:disable', windowMs: 5 * 60_000, max: 10 })
 
 function recoveryHashes(prefs: UserRow['prefs']): string[] {
   const value = (prefs ?? {})[RECOVERY_KEY]
@@ -61,6 +63,9 @@ async function storeRecoveryHashes(user: UserRow, hashes: string[]): Promise<voi
  * ------------------------------------------------------------------ */
 
 routes.get('/factors', requireAuth, async (c) => {
+  if (c.get('tokenAuth')) {
+    throw forbidden('Multi-factor authentication must be managed from an interactive session')
+  }
   // Scoped by user, not by instance: a second factor protects the account, so
   // the caller must see (and be able to remove) factors enrolled anywhere.
   const user = c.get('user')
@@ -90,14 +95,16 @@ routes.get('/factors', requireAuth, async (c) => {
 })
 
 routes.post('/setup', requireAuth, async (c) => {
+  if (c.get('tokenAuth')) {
+    throw forbidden('Multi-factor authentication must be managed from an interactive session')
+  }
   const user = c.get('user')
-  const org = c.get('org')
 
-  // On an MFA-enforced instance, a half-authenticated session (`mfa: false`)
-  // may only enrol a *first* factor. Once an enabled factor exists, allowing
-  // setup from an unverified session would let a password-only attacker enrol
-  // their own authenticator and bypass the victim's second factor.
-  if (mfaRequiredFor(org) && c.get('mfaVerified') === false && (await hasEnabledFactor(user.id))) {
+  // A half-authenticated session (`mfa: false`) may only enrol a *first*
+  // factor. Once an enabled factor exists — whether required by instance policy
+  // or enrolled voluntarily — an unverified session must prove it first so a
+  // password-only attacker cannot enrol their own authenticator on any org.
+  if (c.get('mfaVerified') === false && (await hasEnabledFactor(user.id))) {
     throw new ApiError(
       403,
       'Complete multi-factor authentication with an existing authenticator before adding another',
@@ -157,11 +164,14 @@ const verifySchema = z.object({
   code: z.string().trim().min(6).max(8),
 })
 
-routes.post('/verify', challengeLimiter, requireAuth, async (c) => {
+routes.post('/verify', verifyLimiter, requireAuth, async (c) => {
+  if (c.get('tokenAuth')) {
+    throw forbidden('Multi-factor authentication must be managed from an interactive session')
+  }
   const actor = c.get('user')
   const org = c.get('org')
 
-  if (mfaRequiredFor(org) && c.get('mfaVerified') === false && (await hasEnabledFactor(actor.id))) {
+  if (c.get('mfaVerified') === false && (await hasEnabledFactor(actor.id))) {
     throw new ApiError(
       403,
       'Complete multi-factor authentication with an existing authenticator first',
@@ -228,6 +238,9 @@ const challengeSchema = z.object({ code: z.string().trim().min(6).max(40) })
  * authenticator, or a recovery code as the fallback when the phone is gone.
  */
 routes.post('/challenge', challengeLimiter, requireAuth, async (c) => {
+  if (c.get('tokenAuth')) {
+    throw forbidden('Multi-factor authentication must be completed from an interactive session')
+  }
   const user = c.get('user')
   const org = c.get('org')
   const body = validate(challengeSchema, await c.req.json())
@@ -250,40 +263,52 @@ routes.post('/challenge', challengeLimiter, requireAuth, async (c) => {
     .filter((entry) => entry.match !== null && entry.match.counter > entry.factor.lastCounter)
 
   if (hits.length > 0) {
-    method = 'totp'
-    matched = hits[0]!.factor.id
-    matchedCounter = hits[0]!.match!.counter
-  } else {
-    // A recovery code is single-use: spend exactly the one that matched.
-    const [row] = await db.select().from(users).where(eq(users.id, user.id)).limit(1)
-    const stored = recoveryHashes(row?.prefs ?? null)
-    // scrypt is deliberately slow: a leaked list of hashes must not be
-    // walkable offline.
-    let index = -1
-    for (let position = 0; position < stored.length; position += 1) {
-      if (await verifyRecoveryCode(body.code, stored[position]!)) {
-        index = position
+    // Atomically advance `lastCounter` only if it is still below `matchedCounter`
+    // so concurrent requests cannot spend the same TOTP step twice.
+    for (const hit of hits) {
+      const [spent] = await db
+        .update(mfaFactors)
+        .set({ lastUsedAt: new Date(), lastCounter: hit.match!.counter })
+        .where(and(eq(mfaFactors.id, hit.factor.id), lt(mfaFactors.lastCounter, hit.match!.counter)))
+        .returning({ id: mfaFactors.id })
+      if (spent) {
+        method = 'totp'
+        matched = hit.factor.id
+        matchedCounter = hit.match!.counter
         break
       }
     }
-    if (index >= 0) {
-      method = 'recovery'
-      await db
+  } else {
+    // A recovery code is single-use: lock/serialize verification and spend
+    // inside a transaction so concurrent requests cannot reuse the same code.
+    const spentRecovery = await db.transaction(async (tx) => {
+      if (env.dbDriver === 'postgres') {
+        await (tx as unknown as { execute: (query: unknown) => Promise<unknown> }).execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext(${`mfa:${user.id}`}))`,
+        )
+      }
+      const [row] = await tx.select().from(users).where(eq(users.id, user.id)).limit(1)
+      const stored = recoveryHashes(row?.prefs ?? null)
+      let index = -1
+      for (let position = 0; position < stored.length; position += 1) {
+        if (await verifyRecoveryCode(body.code, stored[position]!)) {
+          index = position
+          break
+        }
+      }
+      if (index < 0) return false
+      await tx
         .update(users)
         .set({ prefs: { ...(row!.prefs ?? {}), [RECOVERY_KEY]: stored.filter((_, i) => i !== index) } })
         .where(eq(users.id, user.id))
-    }
+      return true
+    })
+    if (spentRecovery) method = 'recovery'
   }
 
   // One message for both failure modes: never reveal whether a code was close.
   if (!method) throw badRequest('That code is not valid')
-
-  if (matched) {
-    await db
-      .update(mfaFactors)
-      .set({ lastUsedAt: new Date(), lastCounter: matchedCounter })
-      .where(eq(mfaFactors.id, matched))
-  }
+  void matchedCounter
 
   const [full] = await db.select().from(users).where(eq(users.id, user.id)).limit(1)
   await promoteSession(c, full as UserRow)
@@ -307,11 +332,14 @@ routes.post('/challenge', challengeLimiter, requireAuth, async (c) => {
   return c.json({ ok: true, mfaVerified: true, method, recoveryCodesRemaining: remaining })
 })
 
-routes.post('/disable', challengeLimiter, requireAuth, async (c) => {
+routes.post('/disable', disableLimiter, requireAuth, async (c) => {
+  if (c.get('tokenAuth')) {
+    throw forbidden('Multi-factor authentication must be managed from an interactive session')
+  }
   const actor = c.get('user')
   const org = c.get('org')
 
-  if (mfaRequiredFor(org) && c.get('mfaVerified') === false) {
+  if (c.get('mfaVerified') === false) {
     throw new ApiError(
       403,
       'Complete multi-factor authentication before removing an authenticator',
@@ -328,11 +356,12 @@ routes.post('/disable', challengeLimiter, requireAuth, async (c) => {
     .limit(1)
   if (!factor) throw notFound('Authenticator not found')
 
-  // Proving the code before deleting keeps a hijacked session from removing
-  // the account's second factor. Note: allowing the same step on a freshly
-  // enrolled factor avoids stranding immediate disable during setup tests.
+  // Proving a fresh unspent code before deleting keeps an observed code from
+  // being replayed to remove an enabled second factor.
   const match = matchTotp(decryptSecret(factor.secret), body.code)
-  if (!match) throw badRequest('That code is not valid')
+  if (!match || (factor.enabled && match.counter <= factor.lastCounter)) {
+    throw badRequest('That code is not valid')
+  }
 
   await db.delete(mfaFactors).where(eq(mfaFactors.id, factor.id))
 
@@ -382,21 +411,19 @@ routes.post('/recovery', recoveryLimiter, async (c) => {
   // enumerate which addresses have MFA or recovery codes.
   const failure = unauthorized('That recovery code is not valid')
 
+  const DUMMY_RECOVERY_HASH =
+    'scrypt$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
   const stored = recoveryHashes(user?.prefs ?? null)
-  if (!user || stored.length === 0) {
-    // Run a dummy KDF check so timing cannot distinguish accounts with MFA.
-    await verifyRecoveryCode(body.code, 'scrypt$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA')
-    throw failure
-  }
-
+  // Always run a fixed number of scrypt verifications without short-circuiting
+  // so response timing cannot reveal whether the account exists, has MFA, or
+  // how many recovery codes remain.
   let matchedCode = false
-  for (const hash of stored) {
-    if (await verifyRecoveryCode(body.code, hash)) {
-      matchedCode = true
-      break
-    }
+  for (let i = 0; i < RECOVERY_CODE_COUNT; i += 1) {
+    const hash = i < stored.length ? stored[i]! : DUMMY_RECOVERY_HASH
+    const ok = await verifyRecoveryCode(body.code, hash)
+    if (i < stored.length && ok) matchedCode = true
   }
-  if (!matchedCode) throw failure
+  if (!user || stored.length === 0 || !matchedCode) throw failure
 
   // A lost phone leaves no way to re-enrol, so recovery resets the second
   // factor completely; the audit entry is the compensating control.

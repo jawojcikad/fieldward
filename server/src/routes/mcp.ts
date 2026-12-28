@@ -1,8 +1,13 @@
 import { Hono } from 'hono'
 import type { Context } from 'hono'
+import { env } from '../env'
+import { rateLimit } from '../middleware/rate-limit'
 import { requireAuth } from '../middleware/tenancy'
 import type { Permission } from '../lib/permissions'
 import type { AppEnv } from '../types'
+
+const MAX_MCP_BATCH = 20
+const mcpLimiter = rateLimit({ scope: 'mcp', windowMs: 60_000, max: 120 })
 
 /**
  * Native Streamable HTTP Model Context Protocol (MCP) server (`POST /api/mcp`).
@@ -336,7 +341,17 @@ export function createMcpRoutes(app: Hono<AppEnv>): Hono<AppEnv> {
 
     if (auth) headers.set('authorization', auth)
     if (cookie) headers.set('cookie', cookie)
-    if (orgSlug) headers.set('x-org-slug', orgSlug)
+    // Preserve the exact tenant resolved by `/api/mcp` (including hostname /
+    // X-Forwarded-Host resolution behind reverse proxies) on cookie sub-requests.
+    if (orgSlug) {
+      headers.set('x-org-slug', orgSlug)
+    } else if (!c.get('tokenAuth')) {
+      headers.set('x-org-slug', c.get('org').slug)
+    }
+    if (env.trustProxy) {
+      const xff = c.req.header('x-forwarded-for')
+      if (xff) headers.set('x-forwarded-for', xff)
+    }
     if (lang) headers.set('accept-language', lang)
     if (reqId) headers.set('x-request-id', reqId)
     if (spec.body !== undefined) headers.set('content-type', 'application/json')
@@ -365,7 +380,11 @@ export function createMcpRoutes(app: Hono<AppEnv>): Hono<AppEnv> {
     }
   }
 
-  async function handleRpc(c: Context<AppEnv>, req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+  async function handleRpc(c: Context<AppEnv>, raw: unknown): Promise<JsonRpcResponse | null> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return rpcErr(null, -32600, 'Invalid JSON-RPC 2.0 request')
+    }
+    const req = raw as JsonRpcRequest
     const id = req.id === undefined ? null : req.id
     const isNotification = req.id === undefined
 
@@ -489,7 +508,7 @@ export function createMcpRoutes(app: Hono<AppEnv>): Hono<AppEnv> {
     }),
   )
 
-  routes.post('/', async (c) => {
+  routes.post('/', mcpLimiter, async (c) => {
     let payload: unknown
     try {
       payload = await c.req.json()
@@ -499,16 +518,19 @@ export function createMcpRoutes(app: Hono<AppEnv>): Hono<AppEnv> {
 
     if (Array.isArray(payload)) {
       if (payload.length === 0) return c.json(rpcErr(null, -32600, 'Empty JSON-RPC batch'), 400)
+      if (payload.length > MAX_MCP_BATCH) {
+        return c.json(rpcErr(null, -32600, `JSON-RPC batch exceeds maximum of ${MAX_MCP_BATCH} requests`), 400)
+      }
       const responses: JsonRpcResponse[] = []
       for (const item of payload) {
-        const result = await handleRpc(c, item as JsonRpcRequest)
+        const result = await handleRpc(c, item)
         if (result !== null) responses.push(result)
       }
       if (responses.length === 0) return c.body(null, 202)
       return c.json(responses)
     }
 
-    const result = await handleRpc(c, payload as JsonRpcRequest)
+    const result = await handleRpc(c, payload)
     if (result === null) return c.body(null, 202)
     return c.json(result)
   })

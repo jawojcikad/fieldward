@@ -192,7 +192,9 @@ export async function migrate(options: { quiet?: boolean } = {}): Promise<Migrat
 }
 
 if (import.meta.main) {
-  console.log(`Migrating ${env.dbDriver} → ${env.dbDriver === 'postgres' ? env.postgresUrl : env.databasePath}`)
+  const safeTarget =
+    env.dbDriver === 'postgres' ? env.postgresUrl.replace(/:[^:@/]*@/, ':***@') : env.databasePath
+  console.log(`Migrating ${env.dbDriver} → ${safeTarget}`)
   const result = await migrate()
   console.log(`Done — ${result.applied.length} applied, ${result.skipped.length} skipped\n`)
   process.exit(0)

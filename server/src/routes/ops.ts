@@ -1,14 +1,17 @@
+import { timingSafeEqual } from 'node:crypto'
 import { Hono } from 'hono'
 import { sql } from 'drizzle-orm'
 import { db, pingDatabase } from '../db/client'
 import { organizations, sessions, users } from '../db/schema'
 import { cacheConfigured, env } from '../env'
+import { unauthorized } from '../lib/errors'
 import { queueDepth } from '../lib/queue'
 import { eventBusDescription, subscriberCount } from '../lib/sse'
 import { rateLimiterDescription } from '../middleware/rate-limit'
 import { getPublisher } from '../lib/redis'
 import { requireAuth, requirePlatformAdmin } from '../middleware/tenancy'
 import { metrics } from '../lib/metrics'
+import { bearerSecret } from './tokens'
 import type { AppEnv } from '../types'
 
 /**
@@ -30,44 +33,34 @@ const redisReachable = async (): Promise<boolean> => {
   return redis ? redis.ping() : false
 }
 
-/** Readiness: can we serve traffic? Checks the database and reports the queue. */
+/** Readiness: can we serve traffic? Returns minimal status without leaking internals. */
 routes.get('/ready', async (c) => {
-  const checks: Record<string, { ok: boolean; detail?: string }> = {}
+  const checks: Record<string, { ok: boolean }> = {}
 
   try {
     await pingDatabase()
-    checks.database = { ok: true, detail: env.dbDriver }
-  } catch (error) {
-    checks.database = { ok: false, detail: error instanceof Error ? error.message : 'unknown' }
+    checks.database = { ok: true }
+  } catch {
+    checks.database = { ok: false }
   }
 
   try {
-    const [row] = await db.select({ value: sql<number>`count(*)` }).from(organizations)
-    checks.instances = { ok: true, detail: `${row?.value ?? 0} provisioned` }
-  } catch (error) {
-    checks.instances = { ok: false, detail: error instanceof Error ? error.message : 'unknown' }
+    await db.select({ value: sql<number>`count(*)` }).from(organizations)
+    checks.instances = { ok: true }
+  } catch {
+    checks.instances = { ok: false }
   }
 
   // Redis is reported but never gates readiness: the API degrades to local
   // event fan-out and local rate limiting, so losing it degrades the fleet
   // rather than taking it offline.
-  checks.eventBus = {
-    ok: true,
-    detail: cacheConfigured() ? await redisReachable().then((up) => (up ? 'redis pub/sub' : 'redis unreachable')) : 'in-process',
+  if (cacheConfigured()) {
+    await redisReachable().catch(() => false)
   }
+  checks.eventBus = { ok: true }
 
   const ready = Object.values(checks).every((check) => check.ok)
-  return c.json(
-    {
-      ready,
-      checks,
-      queue: await queueDepth().catch(() => null),
-      cache: cacheConfigured() ? 'redis' : 'in-process',
-      rateLimiter: rateLimiterDescription(),
-      liveTransport: eventBusDescription(),
-    },
-    ready ? 200 : 503,
-  )
+  return c.json({ ready, checks }, ready ? 200 : 503)
 })
 
 /** Deeper operational view, behind auth. */
@@ -100,7 +93,26 @@ routes.get('/status', requireAuth, requirePlatformAdmin, async (c) => {
   })
 })
 
-routes.get('/metrics', (c) => {
+const metricsAuth = async (c: Parameters<typeof requireAuth>[0], next: Parameters<typeof requireAuth>[1]) => {
+  // When METRICS_TOKEN is configured, allow Prometheus scrapers via static
+  // bearer token; if no Authorization header is sent, fall back to interactive
+  // platform-admin cookie auth so operators can still inspect `/api/metrics`.
+  const authHeader = c.req.header('authorization')
+  if (env.metricsToken && authHeader) {
+    const presented = bearerSecret(authHeader)
+    if (presented) {
+      const a = Buffer.from(presented)
+      const b = Buffer.from(env.metricsToken)
+      if (a.length === b.length && timingSafeEqual(a, b)) return next()
+    }
+    throw unauthorized('A valid metrics bearer token is required')
+  }
+  return requireAuth(c, async () => {
+    await requirePlatformAdmin(c, next)
+  })
+}
+
+routes.get('/metrics', metricsAuth, (c) => {
   c.header('Content-Type', 'text/plain; version=0.0.4; charset=utf-8')
   return c.body(metrics())
 })

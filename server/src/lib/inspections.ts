@@ -105,27 +105,36 @@ export async function autoRaiseIssues(
     const id = newId('iss')
     const now = new Date()
 
-    await db.insert(issues).values({
-      id,
-      code: await nextIssueCode(),
-      title: item.prompt.slice(0, 180),
-      description: `Raised automatically from ${inspection.code} — “${item.prompt}”.`,
-      severity,
-      status: 'open',
-      category: inspection.snapshot.category,
-      orgId: inspection.orgId,
-      siteId: inspection.siteId,
-      inspectionId: inspection.id,
-      answerId: answer.id,
-      itemId: item.id,
-      prompt: item.prompt,
-      photoIds: answer.photoIds ?? [],
-      assigneeId: inspection.assigneeId,
-      dueDate: new Date(now.getTime() + (DUE_DAYS[severity] ?? 7) * 86_400_000),
-      createdBy: actor.id,
-      createdAt: now,
-      updatedAt: now,
-    })
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        await db.insert(issues).values({
+          id,
+          code: await nextIssueCode(),
+          title: item.prompt.slice(0, 180),
+          description: `Raised automatically from ${inspection.code} — “${item.prompt}”.`,
+          severity,
+          status: 'open',
+          category: inspection.snapshot.category,
+          orgId: inspection.orgId,
+          siteId: inspection.siteId,
+          inspectionId: inspection.id,
+          answerId: answer.id,
+          itemId: item.id,
+          prompt: item.prompt,
+          photoIds: answer.photoIds ?? [],
+          assigneeId: inspection.assigneeId,
+          dueDate: new Date(now.getTime() + (DUE_DAYS[severity] ?? 7) * 86_400_000),
+          createdBy: actor.id,
+          createdAt: now,
+          updatedAt: now,
+        })
+        break
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        const isCodeClash = /UNIQUE constraint failed: issues\.code|duplicate key value violates unique constraint/i.test(msg)
+        if (!isCodeClash || attempt === 4) throw error
+      }
+    }
 
     created.push(id)
   }

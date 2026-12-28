@@ -19,7 +19,18 @@ import type { AppEnv } from '../types'
 export function clientIp(c: Context<AppEnv>): string {
   if (env.trustProxy) {
     const forwarded = c.req.header('x-forwarded-for')
-    if (forwarded) return forwarded.split(',')[0]!.trim()
+    if (forwarded) {
+      // Read from the right using the configured number of trusted proxy hops
+      // so attacker-prepended left-most values cannot spoof rate-limit buckets.
+      const parts = forwarded
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean)
+      if (parts.length > 0) {
+        const index = Math.max(0, parts.length - env.trustProxyHops)
+        return parts[index]!
+      }
+    }
     const realIp = c.req.header('x-real-ip')
     if (realIp) return realIp.trim()
   }
@@ -33,7 +44,16 @@ export function clientIp(c: Context<AppEnv>): string {
 export function requestHost(c: Context<AppEnv>): string | undefined {
   if (env.trustProxy) {
     const forwarded = c.req.header('x-forwarded-host')
-    if (forwarded) return forwarded.split(',')[0]!.trim()
+    if (forwarded) {
+      const parts = forwarded
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean)
+      if (parts.length > 0) {
+        const index = Math.max(0, parts.length - env.trustProxyHops)
+        return parts[index]!
+      }
+    }
   }
   return c.req.header('host')
 }

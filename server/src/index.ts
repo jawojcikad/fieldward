@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
 import { Hono } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
 import { cors } from 'hono/cors'
 import { secureHeaders } from 'hono/secure-headers'
 import { timing } from 'hono/timing'
@@ -70,7 +71,16 @@ export function createApp(): Hono<AppEnv> {
     const user = c.get('user')
     const org = c.get('org')
 
-    observeRequest(c.req.path, c.req.method, c.res.status, seconds)
+    const matchedRoute =
+      c.res.status === 404 ||
+      !c.req.routePath ||
+      c.req.routePath === '*' ||
+      c.req.routePath === '/*' ||
+      c.req.routePath === '/api/*' ||
+      c.req.routePath === '/scim/*'
+        ? '/:unmatched'
+        : c.req.routePath
+    observeRequest(matchedRoute, c.req.method, c.res.status, seconds)
 
     if (env.nodeEnv !== 'test') {
       console.log(
@@ -138,6 +148,20 @@ export function createApp(): Hono<AppEnv> {
     }
     return next()
   })
+
+  // Cap non-upload API/SCIM request bodies to 2 MiB so oversized JSON payloads
+  // cannot exhaust process memory before route handlers run.
+  const apiBodyLimit = bodyLimit({
+    maxSize: 2 * 1024 * 1024,
+    onError: () => {
+      throw new ApiError(413, 'Request body exceeds the 2 MB limit', 'payload_too_large')
+    },
+  })
+  app.use('/api/*', async (c, next) => {
+    if (c.req.path === '/api/uploads' || c.req.path.startsWith('/api/uploads/')) return next()
+    return apiBodyLimit(c, next)
+  })
+  app.use('/scim/*', apiBodyLimit)
 
   // API-token authentication runs ahead of every route: a bearer token is a
   // complete credential, while cookie sessions keep working unchanged.
@@ -324,6 +348,7 @@ if (isEntrypoint) {
     hostname: env.host,
     fetch: app.fetch,
     idleTimeout: 120,
+    maxRequestBodySize: env.maxUploadBytes + 1_048_576,
   })
 
   console.log(`\n  Fieldward API  →  http://localhost:${server.port}`)

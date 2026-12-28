@@ -1,9 +1,9 @@
 import { createHmac } from 'node:crypto'
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { and, eq, inArray, isNotNull, lt, or } from 'drizzle-orm'
+import { and, eq, inArray, isNotNull, lt, ne, or, sql } from 'drizzle-orm'
 import { db } from '../db/client'
-import { assertUsableUrl } from './url-guard'
+import { assertUsableUrl, pinnedFetch } from './url-guard'
 import { decryptSecret } from './secrets'
 import {
   answers,
@@ -27,7 +27,7 @@ import {
   webhooks,
 } from '../db/schema'
 import { env } from '../env'
-import { CHAIN_SEED, CHAIN_VERSION, chainHash, reanchorChain, recordSync } from './audit'
+import { AUDIT_PG_LOCK_KEY, CHAIN_SEED, CHAIN_VERSION, chainHash, enqueueAuditWrite, reanchorChain, recordSync } from './audit'
 import { extensionForMime } from '../routes/uploads'
 import { failJob, type JobRow } from './queue'
 import { loadTemplateSnapshot } from '../routes/templates'
@@ -209,9 +209,9 @@ async function deliverWebhook(job: JobRow): Promise<Record<string, unknown>> {
   const backoff = hook.backoffSeconds ?? [30, 120, 600, 3600]
   const attempts = delivery.attempts + 1
 
-  let response: Response
+  let response: { ok: boolean; status: number; text: () => Promise<string> }
   try {
-    response = await fetch(hook.url, {
+    response = await pinnedFetch(hook.url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -222,10 +222,8 @@ async function deliverWebhook(job: JobRow): Promise<Record<string, unknown>> {
         'X-Fieldward-Signature': `sha256=${signature}`,
       },
       body,
-      // Do not follow 3xx redirects: a public host redirecting to 169.254.169.254
-      // would bypass the SSRF check above.
-      redirect: 'error',
-      signal: AbortSignal.timeout(10_000),
+      timeoutMs: 10_000,
+      maxResponseBytes: 64 * 1024,
     })
   } catch (error) {
     const message = error instanceof Error ? error.message : 'network error'
@@ -362,37 +360,48 @@ async function materialiseSchedules(job: JobRow): Promise<Record<string, unknown
       if (!inspectorId) {
         throw new Error(`Schedule "${schedule.name}" has neither an assignee nor a creator`)
       }
-      const id = newId('ins')
-      const code = await nextInspectionCode()
-      await db.insert(inspections).values({
-        id,
-        code,
-        title: `${snapshot.templateName} — scheduled`,
-        templateId: snapshot.templateId,
-        templateVersion: snapshot.templateVersion,
-        siteId: schedule.siteId,
-        inspectorId,
-        assigneeId: schedule.assigneeId,
-        status: 'draft',
-        snapshot,
-        progress: 0,
-        answeredCount: 0,
-        itemCount: snapshot.sections.reduce((total, section) => total + section.items.length, 0),
-        score: null,
-        maxScore: null,
-        compliancePct: null,
-        hasCriticalFail: false,
-        notes: `Materialised by schedule “${schedule.name}”.`,
-        scheduledFor: schedule.nextRunAt,
-        startedAt: now,
-        submittedAt: null,
-        closedAt: null,
-        durationSec: null,
-        clientId: null,
-        orgId: schedule.orgId,
-        createdAt: now,
-        updatedAt: now,
-      })
+      let id = ''
+      let code = ''
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        id = newId('ins')
+        code = await nextInspectionCode()
+        try {
+          await db.insert(inspections).values({
+            id,
+            code,
+            title: `${snapshot.templateName} — scheduled`,
+            templateId: snapshot.templateId,
+            templateVersion: snapshot.templateVersion,
+            siteId: schedule.siteId,
+            inspectorId,
+            assigneeId: schedule.assigneeId,
+            status: 'draft',
+            snapshot,
+            progress: 0,
+            answeredCount: 0,
+            itemCount: snapshot.sections.reduce((total, section) => total + section.items.length, 0),
+            score: null,
+            maxScore: null,
+            compliancePct: null,
+            hasCriticalFail: false,
+            notes: `Materialised by schedule “${schedule.name}”.`,
+            scheduledFor: schedule.nextRunAt,
+            startedAt: now,
+            submittedAt: null,
+            closedAt: null,
+            durationSec: null,
+            clientId: null,
+            orgId: schedule.orgId,
+            createdAt: now,
+            updatedAt: now,
+          })
+          break
+        } catch (insertError) {
+          const msg = insertError instanceof Error ? insertError.message : String(insertError)
+          const isCodeClash = /UNIQUE constraint failed: inspections\.code|duplicate key value violates unique constraint/i.test(msg)
+          if (!isCodeClash || attempt === 4) throw insertError
+        }
+      }
 
       await db
         .update(schedules)
@@ -503,7 +512,30 @@ async function purgeOrg(job: JobRow): Promise<Record<string, unknown>> {
   counts.webhooks = (await db.delete(webhooks).where(eq(webhooks.orgId, orgId)).returning({ id: webhooks.id })).length
   counts.apiTokens = (await db.delete(apiTokens).where(eq(apiTokens.orgId, orgId)).returning({ id: apiTokens.id })).length
   counts.ssoConnections = (await db.delete(ssoConnections).where(eq(ssoConnections.orgId, orgId)).returning({ id: ssoConnections.id })).length
-  counts.mfaFactors = (await db.delete(mfaFactors).where(eq(mfaFactors.orgId, orgId)).returning({ id: mfaFactors.id })).length
+
+  // MFA factors protect the *user account* across all instances. Only delete
+  // factors belonging to single-instance non-platform-admin users; for shared
+  // or platform-admin accounts, merely detach the purged orgId reference.
+  const orgMembers = await db
+    .select({ userId: memberships.userId, isPlatformAdmin: users.isPlatformAdmin })
+    .from(memberships)
+    .innerJoin(users, eq(users.id, memberships.userId))
+    .where(eq(memberships.orgId, orgId))
+  const singleOrgUserIds: string[] = []
+  for (const member of orgMembers) {
+    if (member.isPlatformAdmin) continue
+    const other = await db
+      .select({ id: memberships.id })
+      .from(memberships)
+      .where(and(eq(memberships.userId, member.userId), ne(memberships.orgId, orgId)))
+      .limit(1)
+    if (other.length === 0) singleOrgUserIds.push(member.userId)
+  }
+  counts.mfaFactors = singleOrgUserIds.length
+    ? (await db.delete(mfaFactors).where(inArray(mfaFactors.userId, singleOrgUserIds)).returning({ id: mfaFactors.id })).length
+    : 0
+  await db.update(mfaFactors).set({ orgId: null }).where(eq(mfaFactors.orgId, orgId))
+
   counts.memberships = (await db.delete(memberships).where(eq(memberships.orgId, orgId)).returning({ id: memberships.id })).length
   counts.roles = (await db.delete(roles).where(eq(roles.orgId, orgId)).returning({ id: roles.id })).length
   counts.sessions = (await db.delete(sessions).where(eq(sessions.orgId, orgId)).returning({ id: sessions.id })).length
@@ -527,24 +559,33 @@ async function backfillAuditChain(job: JobRow): Promise<Record<string, unknown>>
     return { reanchored: await reanchorChain(orgId) }
   }
 
-  const rows = await db.select().from(auditLog).orderBy(asc(auditLog.seq)).limit(50_000)
-  const lastByOrg = new Map<string, string>()
-
-  for (const row of rows) {
-    if (row.hash) {
-      lastByOrg.set(row.orgId ?? '', row.hash)
-      continue
-    }
-    const prev = lastByOrg.get(row.orgId ?? '') ?? CHAIN_SEED
-    const hash = chainHash(row, prev, CHAIN_VERSION)
-    await db
-      .update(auditLog)
-      .set({ prevHash: prev, hash, chainVersion: CHAIN_VERSION })
-      .where(eq(auditLog.id, row.id))
-    lastByOrg.set(row.orgId ?? '', hash)
-  }
-
-  return { processed: rows.length, chains: lastByOrg.size }
+  return enqueueAuditWrite(async () => {
+    let processed = 0
+    const lastByOrg = new Map<string, string>()
+    await db.transaction(async (tx) => {
+      if (env.dbDriver === 'postgres') {
+        await (tx as unknown as { execute: (query: unknown) => Promise<unknown> }).execute(
+          sql`SELECT pg_advisory_xact_lock(${AUDIT_PG_LOCK_KEY})`,
+        )
+      }
+      const rows = await tx.select().from(auditLog).orderBy(asc(auditLog.seq)).limit(50_000)
+      processed = rows.length
+      for (const row of rows) {
+        if (row.hash) {
+          lastByOrg.set(row.orgId ?? '', row.hash)
+          continue
+        }
+        const prev = lastByOrg.get(row.orgId ?? '') ?? CHAIN_SEED
+        const hash = chainHash(row, prev, CHAIN_VERSION)
+        await tx
+          .update(auditLog)
+          .set({ prevHash: prev, hash, chainVersion: CHAIN_VERSION })
+          .where(eq(auditLog.id, row.id))
+        lastByOrg.set(row.orgId ?? '', hash)
+      }
+    })
+    return { processed, chains: lastByOrg.size }
+  })
 }
 
 /* ------------------------------------------------------------------ *

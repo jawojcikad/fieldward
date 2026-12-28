@@ -19,19 +19,21 @@ export default defineConfig({
         cleanupOutdatedCaches: true,
         runtimeCaching: [
           {
-            // API reads: serve from cache when the field device is offline.
-            // Never cache live streams, auth, MFA, tokens, webhooks, or platform admin responses.
+            // API reads: explicit allowlist of field endpoints needed offline.
+            // Never cache auth, MFA, tokens, audit logs, member rosters, ops, or platform endpoints.
             urlPattern: ({ url, request }) =>
               request.method === 'GET' &&
-              url.pathname.startsWith('/api/') &&
-              !url.pathname.startsWith('/api/files/') &&
-              !url.pathname.startsWith('/api/events') &&
-              !url.pathname.startsWith('/api/auth/') &&
-              !url.pathname.startsWith('/api/mfa/') &&
-              !url.pathname.startsWith('/api/tokens') &&
-              !url.pathname.startsWith('/api/sso/') &&
-              !url.pathname.startsWith('/api/webhooks') &&
-              !url.pathname.startsWith('/api/platform'),
+              (url.pathname === '/api/config' ||
+                url.pathname === '/api/dashboard' ||
+                url.pathname.startsWith('/api/dashboard/') ||
+                url.pathname === '/api/sites' ||
+                url.pathname.startsWith('/api/sites/') ||
+                url.pathname === '/api/templates' ||
+                url.pathname.startsWith('/api/templates/') ||
+                url.pathname === '/api/inspections' ||
+                url.pathname.startsWith('/api/inspections/') ||
+                url.pathname === '/api/issues' ||
+                url.pathname.startsWith('/api/issues/')),
             handler: 'NetworkFirst',
             options: {
               cacheName: 'fieldward-api',

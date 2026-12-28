@@ -1,8 +1,9 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { count, eq } from 'drizzle-orm'
+import { count, eq, sql } from 'drizzle-orm'
 import { db } from '../db/client'
-import { users } from '../db/schema'
+import { memberships, users } from '../db/schema'
+import { env } from '../env'
 import { hashPassword, passwordProblems, verifyPassword } from '../lib/password'
 import { ACCESS_COOKIE, destroySession, issueSession, rotateSession } from '../lib/auth-service'
 import { badRequest, conflict, unauthorized, validate } from '../lib/errors'
@@ -10,7 +11,7 @@ import { record } from '../lib/audit'
 import { hueFromString, newId } from '../lib/ids'
 import { requestMeta } from '../lib/request'
 import { serializeUser } from '../lib/serialize'
-import { ensureDefaultOrg, findOrgById, listMemberships, upsertMembership } from '../lib/tenancy'
+import { ensureDefaultOrg, findOrgById, listMemberships } from '../lib/tenancy'
 import { hasEnabledFactor, mfaRequiredFor } from '../lib/mfa'
 import { rateLimit } from '../middleware/rate-limit'
 import { requireAuth } from '../middleware/auth'
@@ -75,16 +76,33 @@ auth.post('/bootstrap', loginLimiter, async (c) => {
     createdAt: now,
   }
 
-  // Re-check inside a transaction so concurrent bootstrap requests cannot race
-  // to create two platform-admin accounts on a fresh deployment.
+  // Serialise bootstrap across concurrent requests (including PostgreSQL
+  // READ COMMITTED via pg_advisory_xact_lock) so two callers can never both
+  // observe 0 users and mint two platform-admin accounts.
   await db.transaction(async (tx) => {
+    if (env.dbDriver === 'postgres') {
+      await (tx as unknown as { execute: (query: unknown) => Promise<unknown> }).execute(
+        sql`SELECT pg_advisory_xact_lock(73504783)`,
+      )
+    }
     const [existing] = await tx.select({ value: count() }).from(users)
     if ((existing?.value ?? 0) > 0) {
       throw conflict('This instance is already set up — sign in instead')
     }
     await tx.insert(users).values(user)
+    await tx.insert(memberships).values({
+      id: newId('mem'),
+      orgId: org.id,
+      userId: user.id,
+      role: 'admin',
+      roleId: null,
+      status: 'active',
+      invitedBy: null,
+      notifications: null,
+      createdAt: now,
+      lastActiveAt: now,
+    })
   })
-  await upsertMembership({ orgId: org.id, userId: user.id, role: 'admin', status: 'active' })
 
   await issueSession(c, user, { ...requestMeta(c), orgId: org.id, mfaVerified: false })
   record({
@@ -112,12 +130,13 @@ auth.post('/login', loginLimiter, async (c) => {
   const ok = await verifyPassword(body.password, user?.passwordHash ?? 'scrypt$AAAA$AAAA')
 
   if (user?.lockedUntil && user.lockedUntil.getTime() > Date.now()) {
-    throw unauthorized('Account temporarily locked after too many failed attempts — try again later')
+    throw unauthorized('Email or password is incorrect')
   }
 
   if (!user || !ok) {
     if (user) {
-      const nextFailures = (user.failedLogins ?? 0) + 1
+      const lockoutExpired = Boolean(user.lockedUntil && user.lockedUntil.getTime() <= Date.now())
+      const nextFailures = (lockoutExpired ? 0 : (user.failedLogins ?? 0)) + 1
       await db
         .update(users)
         .set({
@@ -140,8 +159,10 @@ auth.post('/login', loginLimiter, async (c) => {
   // The session itself records `mfaVerified: false` until a second factor is
   // actually verified, so switching later into another instance that requires
   // MFA still enforces the challenge.
-  const mfaRequired = org ? mfaRequiredFor(org) : false
+  // Enforce the second factor both when the instance requires it AND whenever
+  // the user voluntarily enrolled a TOTP authenticator.
   const mfaEnrolled = await hasEnabledFactor(user.id)
+  const mfaRequired = (org ? mfaRequiredFor(org) : false) || mfaEnrolled
   const meta = requestMeta(c)
   const now = new Date()
 
@@ -188,15 +209,17 @@ auth.post('/logout', async (c) => {
   return c.json({ ok: true })
 })
 
-auth.get('/me', requireAuth, (c) => {
+auth.get('/me', requireAuth, async (c) => {
   const user = c.get('user')
   const org = c.get('org')
   // Derived from the membership's permissions, so custom roles work too.
   const granted = (permission: string) => user.permissions.includes('*') || user.permissions.includes(permission)
+  const mfaRequired = mfaRequiredFor(org) || (await hasEnabledFactor(user.id))
   return c.json({
     user,
     org: { id: org.id, slug: org.slug, name: org.name, plan: org.plan, status: org.status },
-    mfaRequired: mfaRequiredFor(org),
+    mfaRequired,
+    mfaVerified: c.get('mfaVerified') !== false,
     permissions: {
       manageUsers: granted('member:manage'),
       manageTemplates: granted('template:manage'),

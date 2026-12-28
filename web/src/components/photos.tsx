@@ -87,7 +87,7 @@ export function PhotoUploader({
         {photoIds.map((id) => (
           <div key={id} className="group relative">
             <img
-              src={withTenantQuery(`/api/files/${id}`)}
+              src={withTenantQuery(`/api/files/${encodeURIComponent(id)}`)}
               alt={t('photos.evidence')}
               loading="lazy"
               className="size-16 rounded-lg border border-edge object-cover"
@@ -164,7 +164,7 @@ export function PhotoGallery({ photoIds, size = 'md' }: { photoIds: string[]; si
             className="overflow-hidden rounded-lg border border-edge transition-opacity hover:opacity-80"
           >
             <img
-              src={withTenantQuery(`/api/files/${id}`)}
+              src={withTenantQuery(`/api/files/${encodeURIComponent(id)}`)}
               alt={t('photos.evidence')}
               loading="lazy"
               className={size === 'sm' ? 'size-12 object-cover' : 'size-20 object-cover'}
@@ -178,7 +178,7 @@ export function PhotoGallery({ photoIds, size = 'md' }: { photoIds: string[]; si
           className="fixed inset-0 z-100 flex items-center justify-center bg-canvas/90 p-4 backdrop-blur"
           onClick={() => setPreview(null)}
         >
-          <img src={withTenantQuery(`/api/files/${preview}`)} alt={t('photos.evidence')} className="max-h-full max-w-full rounded-xl" />
+          <img src={withTenantQuery(`/api/files/${encodeURIComponent(preview)}`)} alt={t('photos.evidence')} className="max-h-full max-w-full rounded-xl" />
         </div>
       ) : null}
     </>

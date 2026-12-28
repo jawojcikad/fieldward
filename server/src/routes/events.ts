@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
-import { eventsSince, subscribe, type AppEvent } from '../lib/sse'
-import { requireAuth } from '../middleware/auth'
+import { tooMany } from '../lib/errors'
+import { canSubscribe, eventsSince, subscribe, type AppEvent } from '../lib/sse'
+import { requireAuth, requirePermission } from '../middleware/auth'
 import type { AppEnv } from '../types'
 
 const routes = new Hono<AppEnv>()
@@ -12,8 +13,12 @@ const routes = new Hono<AppEnv>()
  * Tenant isolation is enforced strictly on the server: every subscriber only
  * receives live events and Last-Event-ID replay belonging to its resolved org.
  */
-routes.get('/', requireAuth, (c) => {
+routes.get('/', requireAuth, requirePermission('org:read'), (c) => {
   const orgId = c.get('org').id
+  const userId = c.get('user').id
+  if (!canSubscribe(orgId, userId)) {
+    throw tooMany('Too many concurrent live event streams open')
+  }
   const lastEventId = Number(c.req.header('last-event-id') ?? c.req.query('lastEventId') ?? 0)
 
   let unsubscribe: (() => void) | null = null
@@ -36,7 +41,7 @@ routes.get('/', requireAuth, (c) => {
       controller.enqueue(encoder.encode('retry: 3000\n\n'))
       for (const missed of eventsSince(Number.isFinite(lastEventId) ? lastEventId : 0, orgId)) send(missed)
 
-      unsubscribe = subscribe(send)
+      unsubscribe = subscribe(send, { orgId, userId })
       heartbeat = setInterval(() => {
         try {
           controller.enqueue(encoder.encode(`: ping ${Date.now()}\n\n`))

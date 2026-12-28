@@ -144,7 +144,14 @@ export function hasAll(granted: readonly string[], required: readonly Permission
 /** Everything an admin of an instance may not grant (billing, control plane). */
 export const RESERVED_PERMISSIONS: Permission[] = ['org:billing', 'platform:manage']
 
+/** True only when the principal holds full instance-administrator authority. */
+export function hasFullOrgAdmin(granted: readonly string[], isPlatformAdmin = false): boolean {
+  if (isPlatformAdmin || granted.includes('*')) return true
+  return ROLE_PERMISSIONS.admin.every((permission) => granted.includes(permission))
+}
+
 export function canGrant(granted: readonly string[], candidate: Permission): boolean {
   if (RESERVED_PERMISSIONS.includes(candidate)) return granted.includes('platform:manage')
-  return granted.includes('role:manage') || granted.includes('org:manage')
+  if (granted.includes('*')) return true
+  return granted.includes(candidate)
 }

@@ -2,8 +2,11 @@
 export function csvCell(value: unknown): string {
   if (value === null || value === undefined) return ''
   let text = Array.isArray(value) ? value.join(' | ') : String(value)
-  // Neutralize spreadsheet formula triggers (`=`, `+`, `@`, tab/CR, or non-numeric `-`).
-  if (/^[=+@\t\r]/.test(text) || /^-(?!\d)/.test(text)) {
+  const trimmed = text.trimStart()
+  // Neutralize spreadsheet formula triggers (`=`, `+`, `-`, `@`, tab/CR/LF),
+  // exempting ONLY strict pure numbers (e.g. `-42`, `-3.14`).
+  const isPureNumber = /^-?\d+(?:\.\d+)?$/.test(text)
+  if (!isPureNumber && (/^[=+\-@\t\r\n]/.test(text) || /^[=+\-@]/.test(trimmed))) {
     text = `'${text}`
   }
   return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text

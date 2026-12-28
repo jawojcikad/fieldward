@@ -4,6 +4,7 @@ import { instance } from '../lib/admin-api'
 import { queryKeys } from '../lib/query'
 import { useSession } from '../lib/session'
 import { useI18n } from '../lib/i18n'
+import { clearTenantCache } from '../lib/offline'
 import { setTenantSlug } from '../lib/tenant'
 import { membershipRoleLabel, orgStatusLabel, planLabel, planStyle, orgStatusStyle } from '../lib/format'
 import { Badge, cn, useToast } from './ui'
@@ -95,7 +96,9 @@ export function OrgSwitcher({ compact = false, className }: { compact?: boolean;
         toast.push(t('org.switchFailed', { name }), 'error')
         return
       }
-      // Drop tenant-scoped data first, then let the new session repopulate.
+      // Drop tenant-scoped caches (React Query, SW API cache, IndexedDB snapshots)
+      // before switching so offline reads never show the previous org's data.
+      await clearTenantCache()
       queryClient.clear()
       await refresh()
       await queryClient.invalidateQueries()

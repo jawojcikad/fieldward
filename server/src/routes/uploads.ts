@@ -129,6 +129,13 @@ uploadsRoutes.post('/', requireAuth, async (c) => {
 })
 
 uploadsRoutes.get('/', requireAuth, async (c) => {
+  const actor = c.get('user')
+  const canReadUploads =
+    actor.permissions.includes('*') ||
+    actor.permissions.includes('inspection:read') ||
+    actor.permissions.includes('issue:read') ||
+    actor.permissions.includes('report:read')
+  if (!canReadUploads) throw forbidden('You do not have permission to list uploads')
   const orgId = c.get('org').id
   const rows = await db
     .select()

@@ -1,7 +1,7 @@
 import { Hono } from 'hono'
 import type { Context } from 'hono'
 import { z } from 'zod'
-import { and, asc, count, eq } from 'drizzle-orm'
+import { and, asc, count, eq, gte } from 'drizzle-orm'
 import { db } from '../db/client'
 import { inspections, schedules, sites, templates } from '../db/schema'
 import { badRequest, conflict, notFound, validate } from '../lib/errors'
@@ -359,42 +359,65 @@ routes.post('/:id/run-now', requirePermission('schedule:manage'), async (c) => {
     throw conflict('The assignee is no longer a member of this instance')
   }
 
+  if (org.limits.inspectionsPerMonth > 0 && !actor.isPlatformAdmin) {
+    const monthStart = new Date()
+    monthStart.setDate(1)
+    monthStart.setHours(0, 0, 0, 0)
+    const [{ value: monthlyCount } = { value: 0 }] = await db
+      .select({ value: count() })
+      .from(inspections)
+      .where(and(eq(inspections.orgId, org.id), gte(inspections.createdAt, monthStart)))
+    if ((monthlyCount ?? 0) >= org.limits.inspectionsPerMonth) {
+      throw conflict(`Monthly inspection limit reached (${org.limits.inspectionsPerMonth}) — upgrade the plan to start more`)
+    }
+  }
+
   const snapshot: InspectionSnapshot = await loadTemplateSnapshot(row.templateId, org.id)
   const now = new Date()
-  const id = newId('ins')
-  const code = await nextInspectionCode()
-
-  await db.insert(inspections).values({
-    id,
-    code,
-    title: `${snapshot.templateName} — scheduled`,
-    templateId: snapshot.templateId,
-    templateVersion: snapshot.templateVersion,
-    siteId: row.siteId,
-    // The caller is a real, active user, so they can stand in for a missing
-    // assignee instead of leaving the inspection ownerless.
-    inspectorId: row.assigneeId ?? actor.id,
-    assigneeId: row.assigneeId,
-    status: 'draft',
-    snapshot,
-    progress: 0,
-    answeredCount: 0,
-    itemCount: snapshot.sections.reduce((total, section) => total + section.items.length, 0),
-    score: null,
-    maxScore: null,
-    compliancePct: null,
-    hasCriticalFail: false,
-    notes: `Materialised by schedule “${row.name}”.`,
-    scheduledFor: row.nextRunAt,
-    startedAt: now,
-    submittedAt: null,
-    closedAt: null,
-    durationSec: null,
-    clientId: null,
-    orgId: org.id,
-    createdAt: now,
-    updatedAt: now,
-  })
+  let id = ''
+  let code = ''
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    id = newId('ins')
+    code = await nextInspectionCode()
+    try {
+      await db.insert(inspections).values({
+        id,
+        code,
+        title: `${snapshot.templateName} — scheduled`,
+        templateId: snapshot.templateId,
+        templateVersion: snapshot.templateVersion,
+        siteId: row.siteId,
+        // The caller is a real, active user, so they can stand in for a missing
+        // assignee instead of leaving the inspection ownerless.
+        inspectorId: row.assigneeId ?? actor.id,
+        assigneeId: row.assigneeId,
+        status: 'draft',
+        snapshot,
+        progress: 0,
+        answeredCount: 0,
+        itemCount: snapshot.sections.reduce((total, section) => total + section.items.length, 0),
+        score: null,
+        maxScore: null,
+        compliancePct: null,
+        hasCriticalFail: false,
+        notes: `Materialised by schedule “${row.name}”.`,
+        scheduledFor: row.nextRunAt,
+        startedAt: now,
+        submittedAt: null,
+        closedAt: null,
+        durationSec: null,
+        clientId: null,
+        orgId: org.id,
+        createdAt: now,
+        updatedAt: now,
+      })
+      break
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error)
+      const isCodeClash = /UNIQUE constraint failed: inspections\.code|duplicate key value violates unique constraint/i.test(msg)
+      if (!isCodeClash || attempt === 4) throw error
+    }
+  }
 
   await db
     .update(schedules)

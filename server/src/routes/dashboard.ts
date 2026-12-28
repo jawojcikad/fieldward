@@ -25,6 +25,7 @@ const startOfDay = (offsetDays = 0): Date => {
 routes.get('/', requirePermission('report:read'), async (c) => {
   const actor = c.get('user')
   const orgId = c.get('org').id
+  const canReadAudit = actor.permissions.includes('*') || actor.permissions.includes('audit:read')
   const now = new Date()
   const weekAgo = startOfDay(6)
   const monthAgo = startOfDay(29)
@@ -141,12 +142,14 @@ routes.get('/', requirePermission('report:read'), async (c) => {
       .where(and(eq(issues.orgId, orgId), inArray(issues.status, [...OPEN_STATES])))
       .orderBy(desc(issues.createdAt))
       .limit(6),
-    db
-      .select()
-      .from(auditLog)
-      .where(eq(auditLog.orgId, orgId))
-      .orderBy(desc(auditLog.at))
-      .limit(12),
+    canReadAudit
+      ? db
+          .select()
+          .from(auditLog)
+          .where(eq(auditLog.orgId, orgId))
+          .orderBy(desc(auditLog.at))
+          .limit(12)
+      : Promise.resolve([]),
     db
       .select({
         inspections: count(inspections.id),
@@ -176,7 +179,7 @@ routes.get('/', requirePermission('report:read'), async (c) => {
       totalSubmitted: totals[0]?.submitted ?? 0,
       criticalFailures: totals[0]?.criticalFails ?? 0,
       avgCompliance,
-      liveConnections: subscriberCount(),
+      liveConnections: subscriberCount(orgId),
     },
     bySeverity: severityRows,
     byStatus: statusRows,

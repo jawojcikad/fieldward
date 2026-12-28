@@ -8,7 +8,7 @@
  */
 import { createHash, createPublicKey, createVerify, randomBytes, timingSafeEqual } from 'node:crypto'
 import { env } from '../env'
-import { assertUsableUrl } from './url-guard'
+import { assertUsableUrl, pinnedFetch } from './url-guard'
 
 export interface OidcDiscovery {
   issuer: string
@@ -42,12 +42,23 @@ export interface OidcProfile {
 }
 
 const cache = new Map<string, { value: unknown; expiresAt: number }>()
+const MAX_CACHE_ENTRIES = 200
 
 async function cached<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T> {
+  const now = Date.now()
   const hit = cache.get(key)
-  if (hit && hit.expiresAt > Date.now()) return hit.value as T
+  if (hit && hit.expiresAt > now) return hit.value as T
   const value = await load()
-  cache.set(key, { value, expiresAt: Date.now() + ttlMs })
+  if (cache.size >= MAX_CACHE_ENTRIES) {
+    for (const [k, entry] of cache) {
+      if (entry.expiresAt <= now) cache.delete(k)
+    }
+    if (cache.size >= MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value
+      if (oldest !== undefined) cache.delete(oldest)
+    }
+  }
+  cache.set(key, { value, expiresAt: now + ttlMs })
   return value
 }
 
@@ -81,16 +92,18 @@ export async function discover(issuer: string): Promise<OidcDiscovery> {
   const discoveryUrl = `${base}/.well-known/openid-configuration`
   await guardOidcUrl(discoveryUrl)
   return cached(`oidc:${base}`, 10 * 60_000, async () => {
-    const response = await fetch(discoveryUrl, {
+    const response = await pinnedFetch(discoveryUrl, {
       headers: { Accept: 'application/json' },
-      redirect: 'error',
-      signal: AbortSignal.timeout(8000),
+      timeoutMs: 8000,
+      maxResponseBytes: 512 * 1024,
+      allowLocalhostInDev: true,
     })
     if (!response.ok) throw new Error(`OIDC discovery failed for ${base} (HTTP ${response.status})`)
     const document = (await response.json()) as Partial<OidcDiscovery>
     if (!document.authorization_endpoint || !document.token_endpoint || !document.jwks_uri) {
       throw new Error(`OIDC discovery document for ${base} is missing required endpoints`)
     }
+    assertSafeAuthorizeUrl(document.authorization_endpoint)
     return {
       issuer: document.issuer ?? base,
       authorization_endpoint: document.authorization_endpoint,
@@ -113,6 +126,19 @@ export interface AuthorizeParams {
   verifier: string
 }
 
+function assertSafeAuthorizeUrl(raw: string): URL {
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    throw new Error('OIDC authorization_endpoint is not a valid URL')
+  }
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && !env.isProd)) {
+    throw new Error('OIDC authorization_endpoint must use https')
+  }
+  return parsed
+}
+
 export function buildAuthorizeUrl(input: {
   discovery: OidcDiscovery
   config: OidcConnectionConfig
@@ -124,7 +150,7 @@ export function buildAuthorizeUrl(input: {
   const verifier = randomBytes(48).toString('base64url')
   const challenge = base64url(createHash('sha256').update(verifier).digest())
 
-  const url = new URL(
+  const url = assertSafeAuthorizeUrl(
     input.config.authorizationEndpoint ?? input.discovery.authorization_endpoint,
   )
   url.searchParams.set('response_type', 'code')
@@ -158,7 +184,11 @@ interface Jwk {
 async function jwks(uri: string): Promise<Jwk[]> {
   await guardOidcUrl(uri)
   return cached(`jwks:${uri}`, 10 * 60_000, async () => {
-    const response = await fetch(uri, { redirect: 'error', signal: AbortSignal.timeout(8000) })
+    const response = await pinnedFetch(uri, {
+      timeoutMs: 8000,
+      maxResponseBytes: 512 * 1024,
+      allowLocalhostInDev: true,
+    })
     if (!response.ok) throw new Error(`JWKS fetch failed (HTTP ${response.status})`)
     return ((await response.json()) as { keys?: Jwk[] }).keys ?? []
   })
@@ -309,12 +339,13 @@ export async function completeLogin(input: {
     tokenHeaders.Authorization = `Basic ${Buffer.from(`${input.config.clientId}:${input.config.clientSecret}`).toString('base64')}`
   }
 
-  const response = await fetch(tokenEndpoint, {
+  const response = await pinnedFetch(tokenEndpoint, {
     method: 'POST',
     headers: tokenHeaders,
     body,
-    redirect: 'error',
-    signal: AbortSignal.timeout(10_000),
+    timeoutMs: 10_000,
+    maxResponseBytes: 512 * 1024,
+    allowLocalhostInDev: true,
   })
 
   if (!response.ok) {
@@ -343,19 +374,24 @@ export async function completeLogin(input: {
   let userinfo: Record<string, unknown> = {}
   if (userinfoEndpoint) {
     await guardOidcUrl(userinfoEndpoint)
-    const infoResponse = await fetch(userinfoEndpoint, {
+    const infoResponse = await pinnedFetch(userinfoEndpoint, {
       headers: { Authorization: `Bearer ${tokens.access_token}`, Accept: 'application/json' },
-      redirect: 'error',
-      signal: AbortSignal.timeout(8000),
+      timeoutMs: 8000,
+      maxResponseBytes: 512 * 1024,
+      allowLocalhostInDev: true,
     })
     if (infoResponse.ok) userinfo = (await infoResponse.json()) as Record<string, unknown>
   }
 
   const email = (claims.email ?? userinfo.email) as string | undefined
+  // Strict boolean check: never treat string "false" as verified.
+  const emailVerified =
+    claims.email_verified === true ||
+    (claims.email_verified === undefined && userinfo.email_verified === true)
   const profile: OidcProfile = {
     subject: String(claims.sub),
     email: email ?? null,
-    emailVerified: Boolean(claims.email_verified ?? userinfo.email_verified),
+    emailVerified,
     name: (claims.name ?? userinfo.name) as string | undefined ?? null,
     givenName: (claims.given_name ?? userinfo.given_name) as string | undefined ?? null,
     familyName: (claims.family_name ?? userinfo.family_name) as string | undefined ?? null,

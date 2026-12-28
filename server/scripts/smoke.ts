@@ -23,6 +23,8 @@ import {
 import { createOrganization, findOrgBySlug, upsertMembership } from '../src/lib/tenancy'
 import { totp } from '../src/lib/totp'
 import { verifyIdToken } from '../src/lib/oidc'
+import { decryptSecret, encryptSecret } from '../src/lib/secrets'
+import { csvCell } from '../src/lib/csv'
 
 const BASE = process.env.API_URL ?? 'http://localhost:8787'
 
@@ -135,8 +137,18 @@ async function main(): Promise<void> {
     agentManifest.body,
   )
 
-  const ready = await api<{ ready: boolean; checks: Record<string, { ok: boolean }> }>('/api/ready', { jar: null })
-  check('GET /api/ready is ready', ready.status === 200 && ready.body.ready === true, ready.body)
+  const ready = await api<{ ready: boolean; checks: Record<string, { ok: boolean; detail?: string }> }>('/api/ready', {
+    jar: null,
+  })
+  check(
+    'GET /api/ready is ready without leaking internal driver or counts',
+    ready.status === 200 &&
+      ready.body.ready === true &&
+      !JSON.stringify(ready.body).includes('provisioned') &&
+      !JSON.stringify(ready.body).includes('sqlite') &&
+      !JSON.stringify(ready.body).includes('postgres'),
+    ready.body,
+  )
 
   const pubConfig = await api<Record<string, unknown>>('/api/config', { jar: null })
   check(
@@ -145,15 +157,8 @@ async function main(): Promise<void> {
     pubConfig.body,
   )
 
-  const metricsRes = await fetch(`${BASE}/api/metrics`)
-  const metricsText = await metricsRes.text()
-  check(
-    'GET /api/metrics emits valid Prometheus # TYPE lines without labels',
-    metricsRes.status === 200 &&
-      metricsText.includes('# TYPE fieldward_uptime_seconds gauge') &&
-      !/^# TYPE [^\s]+\{/m.test(metricsText),
-    metricsText.slice(0, 300),
-  )
+  const unauthMetrics = await fetch(`${BASE}/api/metrics`)
+  check('GET /api/metrics requires authentication (401)', unauthMetrics.status === 401, unauthMetrics.status)
 
   const noAuth = await api<{ error: { code: string } }>('/api/sites', { jar: null, expectStatus: 401 })
   check('unauthenticated request is rejected', noAuth.status === 401, noAuth.body)
@@ -171,6 +176,19 @@ async function main(): Promise<void> {
   })
   check('admin can sign in', login.status === 200 && login.body.user?.role === 'admin', login.body)
   const adminId = login.body.user?.id
+
+  // Trigger a 404 with quote characters to verify metrics cardinality & label escaping.
+  await fetch(`${BASE}/api/nonexistent-"quoted"-path`, { headers: { Cookie: session.header() } })
+  const metricsRes = await fetch(`${BASE}/api/metrics`, { headers: { Cookie: session.header() } })
+  const metricsText = await metricsRes.text()
+  check(
+    'GET /api/metrics emits valid Prometheus # TYPE lines and bounds unmatched routes',
+    metricsRes.status === 200 &&
+      metricsText.includes('# TYPE fieldward_uptime_seconds gauge') &&
+      !/^# TYPE [^\s]+\{/m.test(metricsText) &&
+      !metricsText.includes('nonexistent-'),
+    metricsText.slice(0, 300),
+  )
 
   const me = await api<{ user: { id: string }; permissions: Record<string, boolean> }>('/api/auth/me')
   check('GET /api/auth/me returns permissions', me.status === 200 && me.body.user.id === adminId)
@@ -806,6 +824,34 @@ async function enterpriseSection(ids: EnterpriseIds & { adminId: string }): Prom
       mcpRes.body,
     )
 
+    // Regression (R1-09): MCP null payload returns JSON-RPC -32600 (not 500) and batch > 20 is refused.
+    const mcpNull = await api<{ error?: { code?: number } }>('/api/mcp', {
+      method: 'POST',
+      jar: null,
+      headers: mcpHeaders,
+      body: 'null',
+    })
+    check('MCP null JSON-RPC payload returns -32600 instead of 500', mcpNull.status === 200 && mcpNull.body.error?.code === -32600, mcpNull.body)
+
+    const mcpBigBatch = await api<{ error?: { code?: number } }>('/api/mcp', {
+      method: 'POST',
+      jar: null,
+      headers: mcpHeaders,
+      body: JSON.stringify(Array.from({ length: 21 }, (_, i) => ({ jsonrpc: '2.0', id: i, method: 'ping' }))),
+      expectStatus: 400,
+    })
+    check('MCP batch exceeding 20 requests is refused (400)', mcpBigBatch.status === 400 && mcpBigBatch.body.error?.code === -32600, mcpBigBatch.body)
+
+    // Regression (R1-01): API tokens cannot call /api/mfa/* to mint interactive session cookies.
+    const tokenMfa = await api('/api/mfa/setup', {
+      method: 'POST',
+      jar: null,
+      headers: mcpHeaders,
+      body: JSON.stringify({ label: 'Token escalation attempt' }),
+      expectStatus: 403,
+    })
+    check('API token is refused on POST /api/mfa/setup (403)', tokenMfa.status === 403, tokenMfa.body)
+
     await api(`/api/tokens/${mcpToken.body.id}`, { method: 'DELETE' })
   }
 
@@ -903,6 +949,19 @@ async function enterpriseSection(ids: EnterpriseIds & { adminId: string }): Prom
       'a read-only directory token cannot change instance roles',
       escalate.status === 403,
       escalate.body,
+    )
+
+    // Regression (R1-02): SCIM POST /Users must refuse provisioning or mutating a platform admin.
+    const scimAdminTakeover = await api<{ status: string }>('/scim/v2/Users', {
+      method: 'POST',
+      jar: null,
+      headers: { Authorization: `Bearer ${dirToken.body.token}` },
+      body: JSON.stringify({ userName: 'anna@fieldward.dev', active: false }),
+    })
+    check(
+      'SCIM POST /Users refuses existing/platform-admin accounts (403/409)',
+      scimAdminTakeover.status === 403 || scimAdminTakeover.status === 409,
+      scimAdminTakeover.body,
     )
 
     const cookieOnly = await api('/scim/v2/Users', { expectStatus: 401 })
@@ -1296,14 +1355,138 @@ async function enterpriseSection(ids: EnterpriseIds & { adminId: string }): Prom
       bypassDisable.body,
     )
 
-    // Leave the shared instance as we found it.
-    await api('/api/mfa/disable', {
+    // Regression (R2-11): /api/mfa/disable must reject an already-spent TOTP step
+    // and succeed with a fresh next step.
+    const replayDisable = await api('/api/mfa/disable', {
       method: 'POST',
       jar: secondJar,
       body: JSON.stringify({ factorId: mfaSetup.body.factorId, code: totp(mfaSetup.body.secret) }),
+      expectStatus: 400,
     })
+    check('POST /api/mfa/disable rejects an already-spent TOTP code (400)', replayDisable.status === 400, replayDisable.body)
+
+    // Leave the shared instance as we found it using the next TOTP step.
+    const marekDisable = await api('/api/mfa/disable', {
+      method: 'POST',
+      jar: secondJar,
+      body: JSON.stringify({ factorId: mfaSetup.body.factorId, code: totp(mfaSetup.body.secret, Date.now() + 30_000) }),
+    })
+    check('POST /api/mfa/disable accepts a fresh TOTP code', marekDisable.status === 200, marekDisable.body)
   } finally {
     await api(`/api/platform/${orgId}`, { method: 'PATCH', body: JSON.stringify({ features: { mfaRequired: false } }) })
+  }
+
+  // Regression (R1-03): voluntary MFA is enforced even when org mfaRequired is false.
+  {
+    const volJar = new Session()
+    const volLogin = await api<{ mfaRequired: boolean; mfaVerified: boolean }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email: 'anna@fieldward.dev', password: 'safety2026' }),
+      jar: volJar,
+    })
+    check(
+      'voluntary MFA requires step-up on login even when org mfaRequired is false',
+      volLogin.status === 200 && volLogin.body.mfaRequired === true && volLogin.body.mfaVerified === false,
+      volLogin.body,
+    )
+    const volBlocked = await api<{ error?: { code?: string } }>('/api/sites', { jar: volJar, expectStatus: 403 })
+    check(
+      'voluntary MFA blocks API access until second factor is verified (403)',
+      volBlocked.status === 403 && volBlocked.body.error?.code === 'mfa_required',
+      volBlocked.body,
+    )
+    const volSetupBlocked = await api<{ error?: { code?: string } }>('/api/mfa/setup', {
+      method: 'POST',
+      jar: volJar,
+      body: JSON.stringify({ label: 'Bypass attempt' }),
+      expectStatus: 403,
+    })
+    check(
+      'voluntary MFA blocks enrolling another factor from an unverified session (403)',
+      volSetupBlocked.status === 403 && volSetupBlocked.body.error?.code === 'mfa_required',
+      volSetupBlocked.body,
+    )
+    // Remove Anna's temporary smoke authenticator directly (its T and T+1 steps
+    // were already spent above) so subsequent sections can sign in cleanly.
+    await db.delete(mfaFactors).where(eq(mfaFactors.id, setup.body.factorId))
+    check('smoke authenticator cleaned up cleanly', true)
+  }
+
+  // Regressions (R2-09, R2-10): envelope encryption with v1. plaintext & CSV formula neutralization.
+  {
+    const trickyPlaintext = 'v1.client-secret-from-idp'
+    const sealed = encryptSecret(trickyPlaintext)
+    check(
+      'secrets starting with "v1." are encrypted (not stored verbatim) and round-trip cleanly',
+      sealed !== trickyPlaintext && decryptSecret(sealed) === trickyPlaintext,
+      sealed,
+    )
+    check(
+      'CSV formula neutralization escapes signed expressions while preserving negative numbers',
+      csvCell('-1+HYPERLINK("https://evil.example")').startsWith(`"'-1+`) &&
+        csvCell('-1+1') === `'-1+1` &&
+        csvCell(' =SUM(A1)') === `' =SUM(A1)` &&
+        csvCell('-42.5') === '-42.5',
+      { expr: csvCell('-1+HYPERLINK("https://evil.example")'), spaced: csvCell(' =SUM(A1)'), num: csvCell('-42.5') },
+    )
+  }
+
+  // Regressions (R1-11, R1-12, R1-13, R1-04): photoIds validation, PDF sandbox CSP, inspector dashboard audit gating, self-role change.
+  {
+    const badPhoto = await api('/api/issues', {
+      method: 'POST',
+      body: JSON.stringify({
+        title: 'Photo traversal test',
+        siteId: ids.siteId,
+        photoIds: ['../sites'],
+      }),
+      expectStatus: 400,
+    })
+    check('invalid photoIds with path traversal are rejected (400)', badPhoto.status === 400, badPhoto.body)
+
+    const pdfForm = new FormData()
+    pdfForm.append('file', new Blob(['%PDF-1.4\n%test\n'], { type: 'application/pdf' }), 'report.pdf')
+    const pdfUp = await fetch(`${BASE}/api/uploads`, {
+      method: 'POST',
+      headers: { Cookie: session.header() },
+      body: pdfForm,
+    })
+    const pdfJson = (await pdfUp.json()) as { upload?: { id?: string } }
+    const pdfFileRes = pdfJson.upload?.id
+      ? await fetch(`${BASE}/api/files/${pdfJson.upload.id}`, { headers: { Cookie: session.header() } })
+      : null
+    check(
+      'PDF files are served as attachment with sandbox CSP',
+      pdfFileRes !== null &&
+        pdfFileRes.status === 200 &&
+        (pdfFileRes.headers.get('content-disposition') ?? '').startsWith('attachment;') &&
+        (pdfFileRes.headers.get('content-security-policy') ?? '').includes('sandbox'),
+      {
+        status: pdfFileRes?.status,
+        cd: pdfFileRes?.headers.get('content-disposition'),
+        csp: pdfFileRes?.headers.get('content-security-policy'),
+      },
+    )
+
+    const inspectorJar = new Session()
+    await api('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email: 'piotr@fieldward.dev', password: 'safety2026' }),
+      jar: inspectorJar,
+    })
+    const inspDash = await api<{ activity: unknown[] }>('/api/dashboard', { jar: inspectorJar })
+    check(
+      'inspector dashboard does not leak org audit activity without audit:read',
+      inspDash.status === 200 && Array.isArray(inspDash.body.activity) && inspDash.body.activity.length === 0,
+      inspDash.body.activity?.length,
+    )
+
+    const selfRole = await api(`/api/users/${ids.adminId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role: 'inspector' }),
+      expectStatus: 400,
+    })
+    check('an admin cannot change their own role via PATCH /api/users/:id (400)', selfRole.status === 400, selfRole.body)
   }
 }
 

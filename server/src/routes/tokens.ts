@@ -2,14 +2,15 @@ import { Hono } from 'hono'
 import type { Context } from 'hono'
 import { createMiddleware } from 'hono/factory'
 import { z } from 'zod'
-import { and, desc, eq } from 'drizzle-orm'
+import { and, desc, eq, isNull } from 'drizzle-orm'
 import { db } from '../db/client'
 import { apiTokens, users } from '../db/schema'
+import { env } from '../env'
 import { badRequest, forbidden, notFound, unauthorized, validate } from '../lib/errors'
 import { recordSync } from '../lib/audit'
 import { newId, randomToken, sha256 } from '../lib/ids'
 import { findOrgById, membershipFor, type MembershipWithOrg, type TenantContext } from '../lib/tenancy'
-import { RESERVED_PERMISSIONS, sanitisePermissions, type Permission } from '../lib/permissions'
+import { hasFullOrgAdmin, RESERVED_PERMISSIONS, sanitisePermissions, type Permission } from '../lib/permissions'
 import { requireAuth, requireFeature, requirePermission } from '../middleware/tenancy'
 import type { AppEnv, AuthUser } from '../types'
 import type { UserRow } from '../lib/serialize'
@@ -118,12 +119,36 @@ export async function authenticateApiToken(secret: string): Promise<ApiTokenPrin
  * presents a bad token fails loudly instead of silently degrading.
  */
 export const apiTokenAuth = createMiddleware<AppEnv>(async (c, next) => {
+  // Let Prometheus scrape `/api/metrics` with its static METRICS_TOKEN bearer
+  // secret without intercepting it as a Fieldward personal access token.
+  if (c.req.path === '/api/metrics' && env.metricsToken) return next()
+
   const secret = bearerSecret(c.req.header('authorization'))
   if (!secret) return next()
 
   // `authenticateApiToken` already proved the membership; reuse it rather than
   // asking the database the same question twice on every request.
   const { token, user, org, membership } = await authenticateApiToken(secret)
+
+  // Demotion enforcement (R2-01):
+  // - Personal access tokens are clamped to the intersection of their minted
+  //   scopes and the owner's *current* membership permissions.
+  // - Service-account tokens require their creator to still hold token-admin
+  //   authority (`apitoken:manage` or full org admin) in this instance.
+  let effectivePermissions: string[]
+  if (token.serviceAccount) {
+    const stillCanManageTokens =
+      hasFullOrgAdmin(membership.permissions, user.isPlatformAdmin) ||
+      membership.permissions.includes('apitoken:manage')
+    if (!stillCanManageTokens) {
+      throw forbidden('The creator of this service account token no longer has token administration authority')
+    }
+    effectivePermissions = [...token.scopes]
+  } else {
+    const held = new Set(membership.permissions)
+    const wildcard = held.has('*')
+    effectivePermissions = token.scopes.filter((scope) => wildcard || held.has(scope))
+  }
 
   const principal: AuthUser = {
     id: user.id,
@@ -132,11 +157,10 @@ export const apiTokenAuth = createMiddleware<AppEnv>(async (c, next) => {
     role: membership.role,
     avatarHue: user.avatarHue,
     jobTitle: user.jobTitle,
-    // The token's scopes are the whole authority of the request: a token must
-    // never inherit more than its creator could do, never grant '*', and never
-    // carry platform-operator authority (which is reserved for interactive
-    // platform-admin sessions).
-    permissions: [...token.scopes],
+    // The token's effective scopes are the whole authority of the request:
+    // never widen beyond the owner's current role, never grant '*', and never
+    // carry platform-operator authority.
+    permissions: effectivePermissions,
     membershipId: membership.membershipId,
     isPlatformAdmin: false,
     locale: user.locale || org.locale,
@@ -267,17 +291,18 @@ routes.post('/', requirePermission('apitoken:manage'), requireFeature('apiAccess
     })
   }
 
-  // Neither an API token nor a non-admin custom role may mint scopes it does
-  // not hold itself (org admins with `org:manage` and platform admins may mint
-  // any grantable scope, including SCIM service-account scopes).
-  const isOrgAdmin =
-    !c.get('tokenAuth') &&
-    (actor.isPlatformAdmin || actor.permissions.includes('*') || actor.permissions.includes('org:manage'))
+  // Neither an API token nor a narrower custom role may mint scopes it does
+  // not hold itself; only full instance admins may mint service-account scopes
+  // (including SCIM provisioning scopes).
+  const isOrgAdmin = !c.get('tokenAuth') && hasFullOrgAdmin(actor.permissions, actor.isPlatformAdmin)
   if (!isOrgAdmin) {
     const held = new Set(actor.permissions)
     const beyond = scopes.filter((permission) => !held.has(permission))
     if (beyond.length > 0) {
       throw forbidden(`Cannot mint scopes you do not hold: ${beyond.join(', ')}`)
+    }
+    if (body.serviceAccount) {
+      throw forbidden('Only an instance administrator can create service account tokens')
     }
   }
 
@@ -347,8 +372,41 @@ routes.post('/rotate/:id', requirePermission('apitoken:manage'), requireFeature(
   const previous = await tokenInOrg(c)
   if (previous.revokedAt) throw badRequest('This token has already been revoked — mint a new one instead')
 
+  const scopes = sanitisePermissions(previous.scopes).filter(
+    (permission) =>
+      !RESERVED_PERMISSIONS.includes(permission) &&
+      (GRANTABLE_SCOPES as readonly string[]).includes(permission),
+  )
+  if (scopes.length === 0) {
+    throw badRequest('This token has no rotatable scopes — mint a new one instead')
+  }
+
+  // Enforce the exact same scope ceiling as POST /api/tokens so a narrower
+  // role cannot rotate a higher-privileged token to capture its secret.
+  const isOrgAdmin = !c.get('tokenAuth') && hasFullOrgAdmin(actor.permissions, actor.isPlatformAdmin)
+  if (!isOrgAdmin) {
+    const held = new Set(actor.permissions)
+    const beyond = scopes.filter((permission) => !held.has(permission))
+    if (beyond.length > 0) {
+      throw forbidden(`Cannot rotate a token holding scopes you do not have: ${beyond.join(', ')}`)
+    }
+    if (previous.serviceAccount) {
+      throw forbidden('Only an instance administrator can rotate service account tokens')
+    }
+    if (previous.createdBy !== actor.id) {
+      throw forbidden('Only an instance administrator can rotate another user’s API token')
+    }
+  }
+
   const now = new Date()
-  await db.update(apiTokens).set({ revokedAt: now }).where(eq(apiTokens.id, previous.id))
+  // Atomic single-use revocation prevents concurrent rotate calls from minting
+  // two replacement secrets from the same source token.
+  const [revoked] = await db
+    .update(apiTokens)
+    .set({ revokedAt: now })
+    .where(and(eq(apiTokens.id, previous.id), eq(apiTokens.orgId, org.id), isNull(apiTokens.revokedAt)))
+    .returning({ id: apiTokens.id })
+  if (!revoked) throw badRequest('This token has already been revoked — mint a new one instead')
 
   // Same scopes and the same absolute expiry: rotation replaces the secret,
   // it does not silently extend the credential's life.
@@ -356,7 +414,7 @@ routes.post('/rotate/:id', requirePermission('apitoken:manage'), requireFeature(
     orgId: org.id,
     createdBy: previous.createdBy,
     name: previous.name,
-    scopes: sanitisePermissions(previous.scopes),
+    scopes,
     expiresAt: previous.expiresAt,
     serviceAccount: previous.serviceAccount,
   })

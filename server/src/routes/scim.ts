@@ -10,7 +10,7 @@ import { hashPassword } from '../lib/password'
 import { hueFromString, newId, randomToken } from '../lib/ids'
 import { intParam, requestOrigin } from '../lib/request'
 import { upsertMembership, type TenantContext } from '../lib/tenancy'
-import { ROLE_PERMISSIONS } from '../lib/permissions'
+import { hasFullOrgAdmin, ROLE_PERMISSIONS } from '../lib/permissions'
 import { recordSync } from '../lib/audit'
 import { revokeUserSessions } from '../lib/auth-service'
 import { authenticateApiToken, bearerSecret } from './tokens'
@@ -101,6 +101,15 @@ const scimAuth = createMiddleware<AppEnv>(async (c, next) => {
 
   if (!principal.token.serviceAccount) {
     return scimForbidden(c, 'This API token is not a service account token')
+  }
+
+  // If the admin who created this SCIM token has since been demoted, revoke its
+  // authority immediately so they cannot use SCIM Groups to re-promote themselves.
+  const creatorStillAdmin =
+    hasFullOrgAdmin(principal.membership.permissions, principal.user.isPlatformAdmin) ||
+    principal.membership.permissions.includes('apitoken:manage')
+  if (!creatorStillAdmin) {
+    return scimForbidden(c, 'The creator of this SCIM service account token no longer has admin authority')
   }
 
   c.set('user', {
@@ -348,6 +357,20 @@ routes.post('/Users', canProvision, async (c) => {
   if (existing && (await memberInOrg(org.id, existing.id))) {
     return scimConflict(c, `A user with userName "${body.userName}" already exists in this instance`, 'uniqueness')
   }
+  if (existing) {
+    // A tenant's SCIM token must never mutate or hijack a platform operator or
+    // an account managed by another instance.
+    if (existing.isPlatformAdmin) {
+      return scimForbidden(c, 'Platform administrator accounts cannot be provisioned through instance SCIM')
+    }
+    const [{ value: otherOrgs } = { value: 0 }] = await db
+      .select({ value: count() })
+      .from(memberships)
+      .where(and(eq(memberships.userId, existing.id), ne(memberships.orgId, org.id)))
+    if ((otherOrgs ?? 0) > 0) {
+      return scimConflict(c, `A user with userName "${body.userName}" is already managed by another instance`, 'uniqueness')
+    }
+  }
   if (org.limits.seats > 0) {
     const [{ value }] = await db
       .select({ value: count() })
@@ -489,6 +512,10 @@ function flattenOperations(
         patch.name = ''
         continue
       }
+      if (path === 'displayname' && typeof value === 'string') {
+        patch.name = value.trim()
+        continue
+      }
       const parts = read(value)
       const given = (parts.givenName ?? read(parts.givenName).value) as string | undefined
       const family = (parts.familyName ?? read(parts.familyName).value) as string | undefined
@@ -534,10 +561,13 @@ routes.patch('/Users/:id', canProvision, async (c) => {
     }
   }
 
-  // Renaming the email changes the SCIM userName and must stay unique across other accounts.
+  // Renaming the email changes the SCIM userName and must stay valid and unique across other accounts.
   let newEmail: string | null = null
   if (fromOperations.userName || body.userName) {
     const nextEmail = fromOperations.userName ?? body.userName!
+    if (!z.string().email().safeParse(nextEmail).success) {
+      return scimBadRequest(c, `userName "${nextEmail}" must be a valid email address`, 'invalidValue')
+    }
     if (nextEmail !== row.user.email) {
       const [clash] = await db
         .select({ id: users.id })
@@ -554,13 +584,25 @@ routes.patch('/Users/:id', canProvision, async (c) => {
     if (who.userId === id) return scimForbidden(c, 'A service account cannot deactivate its own account')
     await assertNotLastAdmin(org.id, id)
   }
+  if (patch.active === true && row.membership.status === 'invited') {
+    return scimForbidden(c, 'Pending invitations cannot be force-activated through SCIM')
+  }
+  if (patch.active === true && row.membership.status !== 'active' && org.limits.seats > 0) {
+    const [{ value: seats } = { value: 0 }] = await db
+      .select({ value: count() })
+      .from(memberships)
+      .where(and(eq(memberships.orgId, org.id), eq(memberships.status, 'active')))
+    if ((seats ?? 0) >= org.limits.seats) {
+      return scimConflict(c, `Seat limit reached (${org.limits.seats}) — upgrade the plan to activate more users`)
+    }
+  }
 
-  // Only mutate global account active state if this person belongs solely to
-  // this instance and is not a platform operator; otherwise scope to membership.
+  // Only mutate global account state if this person belongs solely to this
+  // instance (regardless of status in other orgs) and is not a platform operator.
   const [{ value: otherOrgs } = { value: 0 }] = await db
     .select({ value: count() })
     .from(memberships)
-    .where(and(eq(memberships.userId, id), ne(memberships.orgId, org.id), eq(memberships.status, 'active')))
+    .where(and(eq(memberships.userId, id), ne(memberships.orgId, org.id)))
   const singleOrgAccount = (otherOrgs ?? 0) === 0 && !row.user.isPlatformAdmin
 
   const userUpdates: Record<string, unknown> = {}
@@ -618,11 +660,11 @@ routes.delete('/Users/:id', canProvision, async (c) => {
     .set({ status: 'disabled', lastActiveAt: new Date() })
     .where(and(eq(memberships.orgId, org.id), eq(memberships.userId, id)))
 
-  const [{ value: otherActive } = { value: 0 }] = await db
+  const [{ value: otherAny } = { value: 0 }] = await db
     .select({ value: count() })
     .from(memberships)
-    .where(and(eq(memberships.userId, id), ne(memberships.orgId, org.id), eq(memberships.status, 'active')))
-  if ((otherActive ?? 0) === 0 && !row.user.isPlatformAdmin) {
+    .where(and(eq(memberships.userId, id), ne(memberships.orgId, org.id)))
+  if ((otherAny ?? 0) === 0 && !row.user.isPlatformAdmin) {
     await db.update(users).set({ isActive: false }).where(eq(users.id, id))
     await revokeUserSessions(id)
   } else {
@@ -724,9 +766,24 @@ const handleGroupUpdate = async (c: Context<AppEnv>) => {
     if (remove.has(userId)) continue
     const row = await memberInOrg(org.id, userId)
     if (!row) return scimNotFound(c, `User "${userId}" is not in this instance`)
+    if (row.membership.status === 'invited') {
+      return scimForbidden(c, `User "${userId}" has a pending invitation and cannot be force-activated via SCIM`)
+    }
+    if (row.membership.role === 'admin' && role !== 'admin') {
+      await assertNotLastAdmin(org.id, userId)
+    }
+    if (row.membership.status !== 'active' && org.limits.seats > 0) {
+      const [{ value: seats } = { value: 0 }] = await db
+        .select({ value: count() })
+        .from(memberships)
+        .where(and(eq(memberships.orgId, org.id), eq(memberships.status, 'active')))
+      if ((seats ?? 0) >= org.limits.seats) {
+        return scimConflict(c, `Seat limit reached (${org.limits.seats}) — upgrade the plan to activate more users`)
+      }
+    }
     await db
       .update(memberships)
-      .set({ role, status: 'active', lastActiveAt: new Date() })
+      .set({ role, roleId: null, status: 'active', lastActiveAt: new Date() })
       .where(eq(memberships.id, row.membership.id))
     touched.push(row.membership.id)
   }

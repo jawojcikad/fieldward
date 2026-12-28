@@ -4,6 +4,7 @@ import { and, count, eq, gt, isNull, lt } from 'drizzle-orm'
 import { db } from '../db/client'
 import { sessions, users, type Role } from '../db/schema'
 import { env } from '../env'
+import { unauthorized } from './errors'
 import { newId, randomToken, sha256 } from './ids'
 import { signJwt, verifyJwt } from './jwt'
 import type { AppEnv } from '../types'
@@ -96,20 +97,28 @@ export async function issueSession(
 export async function promoteSession(c: Context<AppEnv>, user: UserRow): Promise<void> {
   const accessToken = getCookie(c, ACCESS_COOKIE)
   const claims = accessToken ? verifyJwt(accessToken, env.jwtSecret) : null
-  const sessionId = claims?.jti
-  const refreshToken = getCookie(c, REFRESH_COOKIE)
+  const sessionId = claims?.sub === user.id ? claims.jti : undefined
   const orgId = c.get('org')?.id ?? null
 
-  if (sessionId) {
-    await db
-      .update(sessions)
-      .set({ mfaVerified: true })
-      .where(and(eq(sessions.id, sessionId), eq(sessions.userId, user.id), isNull(sessions.revokedAt)))
-  } else if (refreshToken) {
-    await db
-      .update(sessions)
-      .set({ mfaVerified: true })
-      .where(and(eq(sessions.refreshHash, sha256(refreshToken)), isNull(sessions.revokedAt)))
+  if (!sessionId) {
+    throw unauthorized('An active interactive session is required to complete multi-factor authentication')
+  }
+
+  const [updated] = await db
+    .update(sessions)
+    .set({ mfaVerified: true })
+    .where(
+      and(
+        eq(sessions.id, sessionId),
+        eq(sessions.userId, user.id),
+        isNull(sessions.revokedAt),
+        gt(sessions.expiresAt, new Date()),
+      ),
+    )
+    .returning({ id: sessions.id })
+
+  if (!updated) {
+    throw unauthorized('Session has been revoked')
   }
 
   setCookie(c, ACCESS_COOKIE, accessTokenFor(user, orgId, true, sessionId), accessCookieOptions())

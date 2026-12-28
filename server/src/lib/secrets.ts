@@ -14,23 +14,40 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 import { env } from '../env'
 
 const ALGORITHM = 'aes-256-gcm'
-const PREFIX = 'v1'
+const PREFIX = 'fw_enc_v1'
+const LEGACY_PREFIX = 'v1'
 
 /** The key, derived from whatever the operator configured. */
 function key(): Buffer {
   return createHash('sha256').update(env.encryptionKey).digest()
 }
 
-/** True when the value is already ciphertext rather than a plaintext legacy row. */
-export const isEncrypted = (value: string): boolean => value.startsWith(`${PREFIX}.`)
+function parseEnvelope(value: string): { iv: Buffer; tag: Buffer; data: Buffer } | null {
+  const parts = value.split('.')
+  if (parts.length !== 4) return null
+  const [prefix, ivPart, tagPart, dataPart] = parts
+  if (prefix !== PREFIX && prefix !== LEGACY_PREFIX) return null
+  if (!ivPart || !tagPart || !dataPart) return null
+  if (!/^[A-Za-z0-9_-]+$/.test(ivPart) || !/^[A-Za-z0-9_-]+$/.test(tagPart) || !/^[A-Za-z0-9_-]+$/.test(dataPart)) {
+    return null
+  }
+  const iv = Buffer.from(ivPart, 'base64url')
+  const tag = Buffer.from(tagPart, 'base64url')
+  const data = Buffer.from(dataPart, 'base64url')
+  if (iv.length !== 12 || tag.length !== 16 || data.length === 0) return null
+  return { iv, tag, data }
+}
+
+/** True when the value has a valid self-describing ciphertext envelope. */
+export const isEncrypted = (value: string): boolean => parseEnvelope(value) !== null
 
 /**
- * Encrypts a secret for storage. An empty value stays empty, so "no client
- * secret configured" does not become a non-empty row.
+ * Encrypts a plaintext secret for storage. Always encrypts non-empty input
+ * unconditionally so external secrets that happen to start with a version
+ * prefix (e.g. `v1.…`) are never left in plaintext.
  */
 export function encryptSecret(plaintext: string): string {
   if (!plaintext) return plaintext
-  if (isEncrypted(plaintext)) return plaintext
 
   const iv = randomBytes(12)
   const cipher = createCipheriv(ALGORITHM, key(), iv)
@@ -42,18 +59,19 @@ export function encryptSecret(plaintext: string): string {
 /**
  * Decrypts a stored secret.
  *
- * A value that was never encrypted passes through unchanged, so an existing
- * deployment keeps working after the upgrade and re-encrypts lazily on the next
- * write. A genuinely corrupt ciphertext fails loudly rather than silently
- * becoming an empty secret, which would look like "SSO is misconfigured".
+ * Plaintext legacy rows pass through unchanged so an existing deployment keeps
+ * working after the upgrade and re-encrypts lazily on the next write. A corrupt
+ * ciphertext envelope fails loudly rather than silently returning an empty key.
  */
 export function decryptSecret(stored: string): string {
-  if (!stored || !isEncrypted(stored)) return stored
+  if (!stored) return stored
+  const envelope = parseEnvelope(stored)
+  if (!envelope) {
+    if (stored.startsWith(`${PREFIX}.`)) throw new Error('Malformed encrypted secret')
+    return stored
+  }
 
-  const [, ivPart, tagPart, dataPart] = stored.split('.')
-  if (!ivPart || !tagPart || !dataPart) throw new Error('Malformed encrypted secret')
-
-  const decipher = createDecipheriv(ALGORITHM, key(), Buffer.from(ivPart, 'base64url'))
-  decipher.setAuthTag(Buffer.from(tagPart, 'base64url'))
-  return Buffer.concat([decipher.update(Buffer.from(dataPart, 'base64url')), decipher.final()]).toString('utf8')
+  const decipher = createDecipheriv(ALGORITHM, key(), envelope.iv)
+  decipher.setAuthTag(envelope.tag)
+  return Buffer.concat([decipher.update(envelope.data), decipher.final()]).toString('utf8')
 }

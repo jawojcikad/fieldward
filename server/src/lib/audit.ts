@@ -1,9 +1,27 @@
 import { createHash } from 'node:crypto'
-import { asc, desc, eq, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, isNull, sql } from 'drizzle-orm'
 import { auditLog } from '../db/schema'
 import { db } from '../db/client'
+import { env } from '../env'
 import { newId } from './ids'
 import { broadcast } from './sse'
+
+/** Exact scope filter: `orgId === null` scopes strictly to global/system rows. */
+const orgScope = (orgId: string | null) => (orgId === null ? isNull(auditLog.orgId) : eq(auditLog.orgId, orgId))
+
+/** In-process write serialiser so concurrent audit appends never race on seq/prevHash. */
+let writeQueue: Promise<void> = Promise.resolve()
+
+export function enqueueAuditWrite<T>(task: () => Promise<T>): Promise<T> {
+  const next = writeQueue.then(task, task)
+  writeQueue = next.then(
+    () => undefined,
+    () => undefined,
+  )
+  return next
+}
+
+export const AUDIT_PG_LOCK_KEY = 73504782
 
 export interface AuditInput {
   userId?: string | null
@@ -102,18 +120,18 @@ export function chainHash(entry: ChainEntry, prevHash: string, version = CHAIN_V
   return createHash('sha256').update(fields.join('|')).digest('hex')
 }
 
-async function headOf(orgId: string | null): Promise<string> {
-  const [last] = await db
+async function headOf(orgId: string | null, executor: typeof db = db): Promise<string> {
+  const [last] = await executor
     .select({ hash: auditLog.hash })
     .from(auditLog)
-    .where(orgId ? eq(auditLog.orgId, orgId) : undefined)
+    .where(orgScope(orgId))
     .orderBy(desc(auditLog.seq))
     .limit(1)
   return last?.hash ?? CHAIN_SEED
 }
 
-async function nextSeq(): Promise<number> {
-  const [row] = await db.select({ max: sql<number | null>`max(${auditLog.seq})` }).from(auditLog)
+async function nextSeq(executor: typeof db = db): Promise<number> {
+  const [row] = await executor.select({ max: sql<number | null>`max(${auditLog.seq})` }).from(auditLog)
   return (row?.max ?? 0) + 1
 }
 
@@ -150,113 +168,122 @@ export async function recordSync(input: AuditInput): Promise<void> {
     summary: input.summary,
     at: new Date(),
   }
-  const prevHash = await headOf(input.orgId ?? null)
   const id = newId('aud')
-  // `seq` is allocated by reading the current maximum, so two concurrent
-  // writers can pick the same one. `audit_log.seq` is unique, and without a
-  // retry the loser throws *after* its mutation has already been committed —
-  // turning a successful write into a 500 (and, for webhook registration,
-  // losing the one-time signing secret). Retrying recomputes both the head and
-  // the sequence, so the chain stays correct.
   const actorName = input.actorName ?? 'System'
-  let inserted = false
-  for (let attempt = 0; attempt < 5 && !inserted; attempt += 1) {
-    const seq = await nextSeq()
-    const chainHead = attempt === 0 ? prevHash : await headOf(input.orgId ?? null)
-    const entry = {
-      ...row,
-      seq,
-      userId: input.userId ?? null,
-      actorName,
-      meta: input.meta ?? null,
-      ip: input.ip ?? null,
+
+  const inserted = await enqueueAuditWrite(async () => {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      try {
+        await db.transaction(async (tx) => {
+          // On PostgreSQL, acquire a transaction-scoped advisory lock so
+          // multiple API replicas append to the chain strictly in order.
+          if (env.dbDriver === 'postgres') {
+            await (tx as unknown as { execute: (query: unknown) => Promise<unknown> }).execute(
+              sql`SELECT pg_advisory_xact_lock(${AUDIT_PG_LOCK_KEY})`,
+            )
+          }
+          const txDb = tx as unknown as typeof db
+          const seq = await nextSeq(txDb)
+          const chainHead = await headOf(row.orgId, txDb)
+          const entry = {
+            ...row,
+            seq,
+            userId: input.userId ?? null,
+            actorName,
+            meta: input.meta ?? null,
+            ip: input.ip ?? null,
+          }
+          await tx.insert(auditLog).values({
+            id,
+            at: row.at,
+            seq,
+            userId: input.userId ?? null,
+            actorName,
+            action: input.action,
+            entity: input.entity,
+            entityId: input.entityId ?? null,
+            summary: input.summary,
+            meta: input.meta ?? null,
+            ip: input.ip ?? null,
+            requestId: input.requestId ?? null,
+            orgId: row.orgId,
+            prevHash: chainHead,
+            hash: chainHash(entry, chainHead, CHAIN_VERSION),
+            chainVersion: CHAIN_VERSION,
+          })
+        })
+        return true
+      } catch (error) {
+        if (!isSeqConflict(error)) throw error
+        await Bun.sleep(5 * (attempt + 1))
+      }
     }
-    try {
-      await db.insert(auditLog).values({
-        id,
-        at: row.at,
-        seq,
-        userId: input.userId ?? null,
-        actorName,
-        action: input.action,
-        entity: input.entity,
-        entityId: input.entityId ?? null,
-        summary: input.summary,
-        meta: input.meta ?? null,
-        ip: input.ip ?? null,
-        requestId: input.requestId ?? null,
-        orgId: input.orgId ?? null,
-        prevHash: chainHead,
-        hash: chainHash(entry, chainHead, CHAIN_VERSION),
-        chainVersion: CHAIN_VERSION,
-      })
-      inserted = true
-    } catch (error) {
-      if (!isSeqConflict(error)) throw error
-      // Back off a little so the winner has finished committing.
-      await Bun.sleep(5 * (attempt + 1))
-    }
-  }
+    return false
+  })
+
   if (!inserted) {
-    // Contention this persistent is a real fault, but the caller's mutation has
-    // already happened: failing loudly here would report a failed write for work
-    // that is durably done. Report it and move on.
-    console.error('[audit] could not allocate a sequence after 5 attempts', input.action)
+    console.error('[audit] could not allocate a sequence after 10 attempts', input.action)
     return
   }
   broadcast(
     'activity',
     {
       id: null,
-      orgId: input.orgId ?? null,
+      orgId: row.orgId,
       action: input.action,
       entity: input.entity,
       entityId: input.entityId ?? null,
       summary: input.summary,
-      actorName: input.actorName ?? 'System',
+      actorName,
       at: row.at.toISOString(),
     },
-    input.orgId ?? null,
+    row.orgId,
   )
 }
 
-/** Walks an instance's chain and reports the first broken link. */
-export async function verifyChain(orgId: string | null, limit = 20_000): Promise<{
+/** Walks an instance's entire chain in keyset pages and reports the first broken link. */
+export async function verifyChain(orgId: string | null, pageSize = 5_000): Promise<{
   ok: boolean
   checked: number
   brokenAt: { id: string; seq: number; at: string; action: string; reason: 'hash-mismatch' | 'link-mismatch' } | null
 }> {
-  const rows = await db
-    .select()
-    .from(auditLog)
-    .where(orgId ? eq(auditLog.orgId, orgId) : undefined)
-    .orderBy(asc(auditLog.seq))
-    .limit(limit)
-
   let prev = CHAIN_SEED
   let checked = 0
+  let lastSeq = 0
 
-  for (const row of rows) {
-    if (!row.hash) continue // entry predates chaining
-    checked += 1
+  for (;;) {
+    const rows = await db
+      .select()
+      .from(auditLog)
+      .where(and(orgScope(orgId), gt(auditLog.seq, lastSeq)))
+      .orderBy(asc(auditLog.seq))
+      .limit(pageSize)
+    if (rows.length === 0) break
 
-    if (row.prevHash !== prev) {
-      return {
-        ok: false,
-        checked,
-        brokenAt: { id: row.id, seq: row.seq, at: row.at.toISOString(), action: row.action, reason: 'link-mismatch' },
+    for (const row of rows) {
+      lastSeq = row.seq
+      if (!row.hash) continue // entry predates chaining
+      checked += 1
+
+      if (row.prevHash !== prev) {
+        return {
+          ok: false,
+          checked,
+          brokenAt: { id: row.id, seq: row.seq, at: row.at.toISOString(), action: row.action, reason: 'link-mismatch' },
+        }
       }
-    }
-    // Each row is checked against the formula that produced it, so chains
-    // written before version 2 keep verifying.
-    if (chainHash(row, row.prevHash ?? CHAIN_SEED, row.chainVersion ?? 1) !== row.hash) {
-      return {
-        ok: false,
-        checked,
-        brokenAt: { id: row.id, seq: row.seq, at: row.at.toISOString(), action: row.action, reason: 'hash-mismatch' },
+      // Each row is checked against the formula that produced it, so chains
+      // written before version 2 keep verifying.
+      if (chainHash(row, row.prevHash ?? CHAIN_SEED, row.chainVersion ?? 1) !== row.hash) {
+        return {
+          ok: false,
+          checked,
+          brokenAt: { id: row.id, seq: row.seq, at: row.at.toISOString(), action: row.action, reason: 'hash-mismatch' },
+        }
       }
+      prev = row.hash
     }
-    prev = row.hash
+    if (rows.length < pageSize) break
   }
 
   return { ok: true, checked, brokenAt: null }
@@ -265,33 +292,40 @@ export async function verifyChain(orgId: string | null, limit = 20_000): Promise
 /**
  * Recovery path for a broken chain.
  *
- * Rewriting history silently would defeat the point of the chain, so a repair
- * (a) only runs when explicitly asked for, (b) records what it re-anchored in a
- * fresh `audit.chain_reanchored` entry, and (c) is itself the first link of the
- * new chain. Legacy entries with no hash are linked in without being modified.
+ * Runs inside the same write-serialisation queue + PostgreSQL advisory lock as
+ * `recordSync` so concurrent writes cannot interleave with re-anchoring.
  */
 export async function reanchorChain(orgId: string | null): Promise<{ relinked: number; reason: string | null }> {
-  const before = await verifyChain(orgId)
-  const rows = await db
-    .select()
-    .from(auditLog)
-    .where(orgId ? eq(auditLog.orgId, orgId) : undefined)
-    .orderBy(asc(auditLog.seq))
+  const { before, relinked } = await enqueueAuditWrite(async () => {
+    const before = await verifyChain(orgId)
+    let relinked = 0
+    await db.transaction(async (tx) => {
+      if (env.dbDriver === 'postgres') {
+        await (tx as unknown as { execute: (query: unknown) => Promise<unknown> }).execute(
+          sql`SELECT pg_advisory_xact_lock(${AUDIT_PG_LOCK_KEY})`,
+        )
+      }
+      const rows = await tx
+        .select()
+        .from(auditLog)
+        .where(orgScope(orgId))
+        .orderBy(asc(auditLog.seq))
 
-  let prev = CHAIN_SEED
-  let relinked = 0
-
-  for (const row of rows) {
-    const hash = chainHash(row, prev, CHAIN_VERSION)
-    if (row.hash !== hash || row.prevHash !== prev || row.chainVersion !== CHAIN_VERSION) {
-      await db
-        .update(auditLog)
-        .set({ prevHash: prev, hash, chainVersion: CHAIN_VERSION })
-        .where(eq(auditLog.id, row.id))
-      relinked += 1
-    }
-    prev = hash
-  }
+      let prev = CHAIN_SEED
+      for (const row of rows) {
+        const hash = chainHash(row, prev, CHAIN_VERSION)
+        if (row.hash !== hash || row.prevHash !== prev || row.chainVersion !== CHAIN_VERSION) {
+          await tx
+            .update(auditLog)
+            .set({ prevHash: prev, hash, chainVersion: CHAIN_VERSION })
+            .where(eq(auditLog.id, row.id))
+          relinked += 1
+        }
+        prev = hash
+      }
+    })
+    return { before, relinked }
+  })
 
   if (!before.ok && relinked > 0) {
     await recordSync({

@@ -38,14 +38,30 @@ const sectionSchema = z.object({
   items: z.array(itemSchema).max(200),
 })
 
-const templateSchema = z.object({
-  name: z.string().trim().min(3, 'Give the template a name').max(140),
-  description: z.string().trim().max(1000).nullish(),
-  category: z.string().trim().max(80).nullish(),
-  sections: z.array(sectionSchema).min(1, 'Add at least one section'),
-})
+const templateSchema = z
+  .object({
+    name: z.string().trim().min(3, 'Give the template a name').max(140),
+    description: z.string().trim().max(1000).nullish(),
+    category: z.string().trim().max(80).nullish(),
+    sections: z.array(sectionSchema).min(1, 'Add at least one section').max(50, 'Maximum 50 sections per template'),
+  })
+  .refine((value) => value.sections.reduce((sum, s) => sum + s.items.length, 0) <= 400, {
+    message: 'A template may have at most 400 items across all sections',
+    path: ['sections'],
+  })
 
-const patchSchema = templateSchema.partial().extend({ isArchived: z.boolean().optional() })
+const patchSchema = z
+  .object({
+    name: z.string().trim().min(3, 'Give the template a name').max(140).optional(),
+    description: z.string().trim().max(1000).nullish(),
+    category: z.string().trim().max(80).nullish(),
+    sections: z.array(sectionSchema).min(1, 'Add at least one section').max(50, 'Maximum 50 sections per template').optional(),
+    isArchived: z.boolean().optional(),
+  })
+  .refine((value) => !value.sections || value.sections.reduce((sum, s) => sum + s.items.length, 0) <= 400, {
+    message: 'A template may have at most 400 items across all sections',
+    path: ['sections'],
+  })
 
 /* ------------------------------------------------------------------ */
 
